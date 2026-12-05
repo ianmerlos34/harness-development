@@ -5,7 +5,7 @@ _freeze/
 
 # bloggerai — audit logs (auto-generated, can be large)
 .bloggerai/audit/
-
+.bloggerai
 # bloggerai — config contains API keys, do not commit
 # Remove the next line if you want to track config.yaml in version control
 .bloggerai/config.yaml
