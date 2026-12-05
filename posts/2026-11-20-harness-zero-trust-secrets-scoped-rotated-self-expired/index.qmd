@@ -1,0 +1,494 @@
+---
+title: "Harness: Zero-Trust Secrets — Scoped, Rotated, Self-Expired"
+description: "Implement zero-trust secrets in Harness CI/CD with Vault-backed, stage-scoped tokens that auto-rotate and self-expire. Architecture, policies, and migration path."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [CI/CD, Security, DevOps, Infrastructure]
+tags: [zero-trust, HashiCorp Vault, Harness CI/CD, secrets management, token rotation, least privilege]
+keywords: [zero-trust secrets, Vault secrets management, Harness CI/CD security, token rotation CI/CD, least privilege secrets, self-expiring tokens, Vault AppRole Harness, CI/CD secrets architecture, stage-scoped credentials, zero-trust pipeline security]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+Long-lived API tokens sitting in a `.env` file, baked into a Docker image, or hardcoded in a YAML pipeline definition are the single most common cause of CI/CD pipeline breaches. A leaked GitHub Actions secret, a forgotten `AWS_ACCESS_KEY_ID` in a log file, or a service-account token that never expires because "nobody got around to rotating it" — these aren't hypothetical risks. They're the norm in most production environments, and they're the exact failure mode that zero-trust secrets management exists to eliminate.
+
+So here's what we're actually building: **Vault-backed, stage-scoped secrets wired into Harness CI/CD pipelines** so that no token outlives the pipeline run that needs it. Every secret is generated on demand, scoped to a single stage's permissions, rotated automatically, and destroyed the instant that stage completes. The result? A secrets architecture where the blast radius of any single credential leak is bounded to seconds, not months.
+
+We'll walk through the full architecture, the Vault policy model, the Harness connector wiring, the self-expiry mechanism, least-privilege RBAC, and the audit trail that makes the whole thing forensically sound. If you've already got your pipeline templates and policy gates sorted, this is the security layer that closes the loop.
+
+## The Problem: Why "Good Enough" Secrets Management Isn't
+
+Most teams treat CI/CD secrets as an afterthought. And I get it — you've got a pipeline to ship, a deadline to hit, and the token "works." The typical pattern looks like this:
+
+1. An ops engineer creates a service-account token with broad permissions.
+2. The token is stored in Harness' native secret manager (or a `.env` file in the repo).
+3. Every pipeline stage that needs *any* cloud access reads the same token.
+4. The token is rotated… eventually. Maybe quarterly. Maybe never.
+5. If it leaks, the attacker inherits the full permission set for the entire service account.
+
+And here's the thing — the problem isn't just the token itself. It's the **temporal and spatial scope**: one credential valid across all environments, all stages, and all time. A build stage that should only read from a package registry can instead read from your production database. A test stage that should only write to a staging bucket can instead push to the production bucket. The token doesn't care about your intended boundaries — it grants everything the service account can do. Period.
+
+Zero-trust secrets management inverts this. The principle is simple: **a secret should be no broader in scope, no longer in lifetime, and no higher in privilege than the single operation that needs it.**
+
+## Architecture at a Glance
+
+```{mermaid}
+flowchart LR
+  subgraph Harness Pipeline
+    S1[Stage 1: Build] --> S2[Stage 2: Test] --> S3[Stage 3: Deploy]
+  end
+
+  subgraph Vault Cluster
+    P[Policy Engine]
+    R[Lease Manager]
+    A[Audit Log]
+  end
+
+  S1 -- "request scoped token" --> P
+  S2 -- "request scoped token" --> P
+  S3 -- "request scoped token" --> P
+  P --> R
+  R --> A
+
+  S1 -- "token auto-expires at T+90s" --> X1[Revoked]
+  S2 -- "token auto-expires at T+120s" --> X2[Revoked]
+  S3 -- "token auto-expires at T+30s" --> X3[Revoked]
+```
+
+Three critical properties emerge from this design:
+
+- **Scoped**: Each stage requests a token with a policy that permits *only* the operations that stage performs. The build stage can read from S3 `artifacts/` but cannot write to `prod/`.
+- **Rotated**: Tokens are short-lived (seconds to minutes) and are re-issued per stage. Even if a token is captured mid-execution, its useful window is tiny.
+- **Self-expired**: The Vault lease TTL is set so aggressively that the token dies *before* the stage's next network call if it hangs. No human rotation needed.
+
+## Vault Policy Model: Least Privilege by Construction
+
+The heart of this architecture is a set of fine-grained Vault policies. Rather than a single `default` policy that says `path "secret/*" { capabilities = ["read", "list"] }` (you know, the "just let it read everything" approach), we create per-stage, per-environment policies.
+
+### Policy Naming Convention
+
+```
+harness/{pipeline_name}/{stage_name}/{env}
+```
+
+For a pipeline called `payments-api` with a `deploy` stage targeting `production`:
+
+```
+harness/payments-api/deploy/production
+```
+
+### Example: Build Stage Policy (Read-Only Artifacts)
+
+```hcl
+# vault policy write harness/payments-api/build/staging build-policy.hcl
+
+# Read build artifacts from the staging bucket
+path "s3/payments-artifacts-staging/*" {
+  capabilities = ["read", "list"]
+}
+
+# Read package registry credentials (read-only)
+path "secret/nexus/credentials" {
+  capabilities = ["read"]
+}
+
+# Deny everything else (implicit deny in Vault)
+```
+
+### Example: Deploy Stage Policy (Write to Production, Read Config)
+
+```hcl
+# vault policy write harness/payments-api/deploy/production deploy-policy.hcl
+
+# Write deployment config to production
+path "kubernetes/payments-prod/configmaps/payments-api" {
+  capabilities = ["create", "update", "read"]
+}
+
+# Read the production database connection string
+path "secret/payments-prod/database" {
+  capabilities = ["read"]
+}
+
+# Read the TLS certificate for the ingress
+path "pki/payments-prod/cert" {
+  capabilities = ["read"]
+}
+
+# Deny S3 write, deny staging access, deny admin paths
+```
+
+Here's the key insight that trips people up at first: **Vault's implicit-deny model** means you never write a `deny` rule. You only grant what's needed. Everything else is inaccessible. And honestly, that's fundamentally safer than allowlist-plus-denylist approaches where a single missing deny rule becomes a full compromise.
+
+## Wiring Vault into Harness: The Connector
+
+Harness supports native Vault integration through its **Secrets Manager** connector. The wiring happens in three layers:
+
+### 1. Create the Vault Connector in Harness
+
+In the Harness UI (or via the Harness CD API), create a new connector:
+
+```yaml
+# Harness connector definition (simplified)
+connector:
+  name: vault-prod
+  type: VAULT
+  spec:
+    vaultAddress: "https://vault.internal.prod.svc:8200"
+    vaultToken: "${HARNESS_PLATFORM_VAULT_TOKEN}"  # Bootstrap token, short-lived
+    vaultRoleId: "harness-cicd"                    # AppRole role for pod auth
+    vaultMountPath: "secret"
+    useSSL: true
+    verifySSL: true
+```
+
+The `vaultRoleId` references a **Vault AppRole** that Harness itself uses to authenticate. Now, this bootstrap token is the *only* long-lived credential in the system — and it has a policy scoped to issuing short-lived tokens for the pipeline stages. Nothing more. That's the entire job.
+
+### 2. AppRole Bootstrap Policy
+
+```hcl
+# Policy: harness-bootstrap
+# Allows the Harness platform to request scoped tokens for pipelines
+
+path "auth/approle/login" {
+  capabilities = ["create"]
+}
+
+path "auth/token/create/harness/*" {
+  capabilities = ["create"]
+}
+```
+
+So even if the Harness platform token is compromised, an attacker can only *request* short-lived scoped tokens — they cannot directly read secrets, modify policies, or access the admin API. The damage is contained by design.
+
+### 3. Stage-Level Secret References in Pipeline YAML
+
+In your Harness pipeline definition, each stage references a specific Vault path:
+
+```yaml
+pipeline:
+  name: payments-api
+  stages:
+    - name: build
+      type: BUILD
+      spec:
+        secrets:
+          - name: NEXUS_CREDS
+            source: VAULT
+            connector: vault-prod
+            vaultPath: "secret/nexus/credentials"
+            vaultKey: "credentials"
+            ttl: "90s"          # ← Self-expiry: token dies after 90 seconds
+            scope: "harness/payments-api/build/staging"
+
+    - name: deploy
+      type: DEPLOY
+      spec:
+        secrets:
+          - name: DB_CONNECTION
+            source: VAULT
+            connector: vault-prod
+            vaultPath: "secret/payments-prod/database"
+            vaultKey: "connection_string"
+            ttl: "30s"
+            scope: "harness/payments-api/deploy/production"
+
+          - name: TLS_CERT
+            source: VAULT
+            connector: vault-prod
+            vaultPath: "pki/payments-prod/cert"
+            vaultKey: "certificate"
+            ttl: "30s"
+            scope: "harness/payments-api/deploy/production"
+```
+
+That `ttl` field is the self-expiry mechanism doing its job. When the stage completes (or times out), Harness instructs Vault to revoke the lease immediately. But even if Harness crashes mid-stage? The TTL guarantees the token is dead within the specified window. You don't have to be on call for it.
+
+## The Self-Expiry Mechanism in Detail
+
+This is where the architecture actually earns the "zero-trust" label. There are three layers of expiry enforcement:
+
+| Layer | Mechanism | Max Lifetime |
+|-------|-----------|-------------|
+| Vault lease TTL | Token carries a `lease_id` with a hard TTL | Set per-stage (30s–120s) |
+| Harness stage timeout | Stage failure triggers immediate `vault lease revoke` | Stage timeout (typically 5–15 min) |
+| Pipeline completion hook | Post-pipeline webhook calls `vault auth/token/revoke` for all issued tokens | Pipeline end |
+
+The critical guarantee here: **even in the worst case (Harness pod crashes, network partition, stage hangs indefinitely), the token cannot outlive its Vault lease TTL.** No human intervention required. The token is cryptographically invalid after expiry — Vault rejects it at the KV layer, and any service that validates via `vault token lookup` gets a `403`. Just dead. Gone.
+
+### Timing Diagram
+
+```{mermaid}
+sequenceDiagram
+    participant H as Harness Stage
+    participant V as Vault
+    participant S as Target Service
+
+    H->>V: AppRole login + token request (policy: build/staging, TTL: 90s)
+    V-->>H: Short-lived token (lease_id: abc123)
+    Note over H: Stage begins execution
+    H->>S: API call with short-lived token
+    S->>V: token lookup (optional validation)
+    V-->>S: Valid, TTL remaining: 74s
+    S-->>H: 200 OK
+    Note over H: Stage completes at T+62s
+    H->>V: lease revoke (abc123)
+    V-->>H: 204 No Content
+    Note over V: Token abc123 is now permanently invalid
+    Note over S: Any cached token reference fails at next use
+```
+
+If the stage hangs and never calls `lease revoke`, the token still dies at T+90s. That `Note over S` line is the guarantee that makes this zero-trust. No "trust me, I'll rotate it later." Just: it's gone.
+
+## RBAC: Binding Pipelines to Policies
+
+The Vault policy model handles *what* a token can do. RBAC handles *who* can issue it. In Harness, this maps to:
+
+1. **Harness RBAC roles** → which pipelines a user/team can trigger.
+2. **Vault AppRole** → which policies Harness can request tokens for.
+3. **Vault token policy** → which paths a stage token can access.
+
+```{dot}
+digraph RBAC {
+  rankdir=LR;
+  node [shape=box, style=rounded];
+
+  User["Dev Team\n(Harness RBAC: Pipeline Trigger)"]
+  Harness["Harness Platform\n(AppRole: harness-cicd)"]
+  Vault["Vault Policy Engine\n(harness/payments-api/*)"]
+  Stage1["Build Token\n(read-only artifacts)"]
+  Stage2["Deploy Token\n(write prod config)"]
+  Target1["S3: artifacts-staging/"]
+  Target2["K8s: payments-prod"]
+
+  User -> Harness [label="trigger pipeline"];
+  Harness -> Vault [label="AppRole login\nrequest scoped token"];
+  Vault -> Stage1 [label="TTL 90s"];
+  Vault -> Stage2 [label="TTL 30s"];
+  Stage1 -> Target1 [label="read, list"];
+  Stage2 -> Target2 [label="create, update, read"];
+}
+```
+
+And here's the property that really matters: **a developer who triggers the pipeline cannot obtain a token for a different pipeline, a different stage, or a different environment.** The AppRole is bound to the specific policy namespace, and the policy namespace is bound to the specific pipeline and stage. Cross-pipeline token theft is structurally impossible. You can't even try.
+
+## Audit Trail: Every Secret Access, Logged
+
+Vault's audit logging is non-optional in this architecture. Every token issuance, every secret read, every lease revocation is captured:
+
+```json
+{
+  "request": {
+    "operation": "create",
+    "path": "auth/token/create/harness/payments-api/deploy/production",
+    "remote_address": "10.42.3.17",
+    "auth": {
+      "client_token": "harness-bootstrap-...",
+      "policies": ["harness-bootstrap"]
+    }
+  },
+  "response": {
+    "auth": {
+      "client_token": "shs.xK9f...",
+      "lease_id": "abc123",
+      "lease_duration": 30,
+      "policies": ["harness/payments-api/deploy/production"],
+      "renewable": false
+    }
+  },
+  "timestamp": "2026-11-22T14:32:07.412Z"
+}
+```
+
+Ship these to your SIEM (Datadog, Splunk, ELK) and you have a complete forensic record:
+
+- **Who** triggered the pipeline (Harness RBAC audit log)
+- **What** token was issued (Vault audit log)
+- **Which** secrets were read (Vault audit log, per-path)
+- **When** the token expired (Vault lease log)
+- **Whether** the stage succeeded or failed (Harness pipeline log)
+
+This satisfies SOC 2, ISO 27001, and most regulatory requirements for credential access logging without any additional tooling. No extra SaaS to manage. Just logs.
+
+## Implementation: Step-by-Step
+
+### Step 1: Define Vault Policies Per Stage
+
+```bash
+# Build policies for the payments-api pipeline
+for stage in build test deploy; do
+  for env in staging production; do
+    policy_name="harness/payments-api/${stage}/${env}"
+    vault policy write "$policy_name" "policies/${stage}-${env}.hcl"
+    echo "Created: $policy_name"
+  done
+done
+```
+
+### Step 2: Create the AppRole for Harness
+
+```bash
+vault auth enable approle
+
+vault write auth/approle/role/harness-cicd \
+  secret_id_ttl=5m \
+  secret_id_num_uses=100 \
+  token_ttl=10m \
+  token_num_uses=0 \
+  token_policies=harness-bootstrap
+
+vault read auth/approle/role/harness-cicd/secret-id
+```
+
+Note the `secret_id_ttl=5m` and `secret_id_num_uses=100` — even the bootstrap credentials have bounded lifetime and usage. Because "it's just the bootstrap token" is exactly the kind of thing that becomes the breach six months from now.
+
+### Step 3: Configure the Harness Connector
+
+In the Harness UI: **Account → Connectors → Add → Vault**. Enter the vault address, AppRole role ID, and secret ID. Test the connection. (If it fails, it's almost always a TLS handshake issue — check your cert chain.)
+
+### Step 4: Update Pipeline Stage Definitions
+
+Replace all `source: HARNESS` secret references with `source: VAULT` references, specifying the path, key, TTL, and scope as shown in the earlier YAML example.
+
+### Step 5: Add a Post-Stage Revocation Hook
+
+```yaml
+# Harness pipeline post-stage action
+postStageActions:
+  - name: revoke-vault-leases
+    type: SHELL
+    spec:
+      commands:
+        - |
+          # Revoke any outstanding leases for this pipeline run
+          curl -s -X POST \
+            -H "X-Vault-Token: ${VAULT_BOOTSTRAP_TOKEN}" \
+            "${VAULT_ADDR}/v1/sys/leases/revoke" \
+            -d '{"lease_id": "${STAGE_LEASE_ID}"}'
+```
+
+This is belt-and-suspenders: the TTL handles the crash case, this handles the normal case where you want immediate revocation at stage end.
+
+### Step 6: Wire Audit Logs to SIEM
+
+```bash
+vault audit enable file file_path=/var/log/vault/audit.log
+
+# Ship to Datadog (example)
+docker run -d --name vault-audit-shipper \
+  -v /var/log/vault/audit.log:/logs/vault:ro \
+  datadog/agent:7 log-collector \
+  --file /logs/vault/audit.log \
+  --service vault \
+  --tags "env:prod,team:platform"
+```
+
+## Common Mistakes (and How to Avoid Them)
+
+### Mistake 1: One Policy Per Environment Instead of Per Stage
+
+```hcl
+# ❌ BAD: build and deploy share the same policy
+path "s3/payments-artifacts/*" {
+  capabilities = ["read", "write", "list"]
+}
+```
+
+The build stage doesn't need write access. The deploy stage doesn't need to read from the artifacts bucket. Separate policies per stage eliminate the cross-contamination risk. It's an extra file to maintain, sure — but it's the file that saves you when the build stage gets a dependency injection bug.
+
+### Mistake 2: Setting TTL Too Long
+
+```yaml
+# ❌ BAD: "short-lived" that's actually 24 hours
+ttl: "24h"
+```
+
+If your stage runs for 90 seconds, a 24-hour TTL provides zero security benefit over a static token. You've just added complexity for the same risk. Set TTL to **stage_duration + 15s buffer**. For a 90-second stage, use `ttl: "105s"`.
+
+### Mistake 3: Storing the Vault Token in the Pipeline YAML
+
+```yaml
+# ❌ BAD: the token is now in your Git repo
+spec:
+  vaultToken: "hvs.CAx..."
+```
+
+The token must come from the Harness connector (which fetches it via AppRole at runtime) or from a platform-level environment variable. Never in YAML. I can't stress this enough.
+
+### Mistake 4: Forgetting to Deny Token Renewal
+
+```hcl
+# ❌ BAD: allows the token to be renewed indefinitely
+path "auth/token/renew-self" {
+  capabilities = ["update"]
+}
+```
+
+Set `renewable: false` in the token creation request. The token should die at TTL and stay dead. No second chances.
+
+### Mistake 5: No Audit Logging
+
+Running Vault without `vault audit enable` is like running a payment system without transaction logs. You *might* be fine. You *might*. But the first time something goes wrong, you'll wish you hadn't skipped this. Enable at least one audit device (file, syslog, or a cloud log service) before the first pipeline run.
+
+## How This Fits Into the Broader Harness Architecture
+
+This secrets layer doesn't exist in isolation. It's one component of a layered security and reliability stack:
+
+- **Policy-as-code guardrails** ([OPA/Sentinel enforcement](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/)) can add a hard gate that rejects any pipeline stage whose secret request doesn't match the expected policy name. A stage that requests `harness/payments-api/deploy/production` when it should be using `harness/payments-api/build/staging` fails the policy check before execution.
+
+- **Pipeline observability** ([structured telemetry per stage](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/)) gives you the metrics to alert on anomalous secret access patterns: a stage that normally reads 2 secrets suddenly reading 14, or a token being used from an unexpected source IP.
+
+- **Retry budgets and circuit breakers** ([bounded retries with Redis state](/posts/2026-11-20-harness-retry-budgets-circuit-breakers-in-cicd/)) interact with secrets in a subtle way: if a stage retries, does it get a *new* token or reuse the old one? The answer should always be "new token," because the old one may have already expired. Wire the retry logic to re-request from Vault rather than caching.
+
+- **Pipeline idempotency** ([convergence checkers and checkpoint ledgers](/posts/2026-11-20-harness-pipeline-idempotency-safe-to-re-run-guaranteed/)) ensures that if a deploy stage partially executes and then the token expires mid-operation, the re-run doesn't create duplicate side effects. The secret expiry and the idempotency guarantee are complementary: one prevents credential reuse, the other prevents state corruption.
+
+- **Artifact attestation** ([SLSA Level 3 signing chain](/posts/2026-11-20-harness-artifact-attestation-prove-every-build-is-yours/)) can consume the same scoped secrets. The build stage's token has `read` access to the signing key; the verification stage's token has `read` access to the public key. Neither can write. The attestation chain is cryptographically verifiable without any stage having write access to the signing infrastructure.
+
+- **Composable pipeline templates** ([three-layer template architecture](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/)) let you encode the secret scoping rules as part of the template. A `deploy-production` template automatically carries the correct Vault path, TTL, and policy scope. Teams inherit the security configuration without thinking about it.
+
+## Measuring the Security Posture
+
+Once the architecture is in place, track these metrics to prove it's actually working (not just deployed):
+
+| Metric | Source | Target |
+|--------|--------|--------|
+| Max token lifetime observed | Vault lease log | ≤ stage TTL (90s max) |
+| Tokens issued per pipeline run | Vault audit log | = number of stages (no extras) |
+| Tokens revoked before TTL expiry | Vault audit log | 100% (normal path) |
+| Tokens that expired via TTL (not revoked) | Vault audit log | < 5% (indicates stage hangs) |
+| Secret access from unexpected source IPs | Vault audit log + SIEM | 0 |
+| Policy violations (token used for out-of-scope path) | Vault audit log | 0 |
+
+Export these to your existing Prometheus/Grafana stack. A 20-line exporter that scrapes Vault's `/v1/sys/leases/lookup` endpoint and exposes `vault_lease_ttl_seconds`, `vault_lease_count{stage,env}`, and `vault_revocation_total{reason}` slots right into the same dashboards as your [pipeline cost engineering metrics](/posts/2026-11-20-harness-pipeline-cost-engineering-every-second-budgeted/).
+
+## Migration Path: From Static Tokens to Zero-Trust
+
+You don't have to rip out existing secrets in one PR. Nobody wants to. A practical migration sequence:
+
+1. **Week 1–2**: Stand up Vault, create the AppRole, wire the connector. Run Vault *alongside* existing Harness secrets. No pipeline changes yet.
+2. **Week 3–4**: Migrate the most sensitive pipeline (production deploy) to Vault-backed secrets. Keep the old token as a fallback for one week.
+3. **Week 5–6**: Migrate all staging pipelines. Enable audit log shipping to SIEM.
+4. **Week 7**: Delete all static tokens from Harness' native secret manager. Remove `.env` files from repos. Revoke the old service-account tokens at the cloud provider level.
+5. **Ongoing**: Add new stages/pipelines to the Vault policy model from day one. Add the policy-as-code gate that rejects `source: HARNESS` secret references in new pipeline definitions.
+
+Each step is independently deployable and rollback-safe. You're not doing a big-bang cutover. Breathe.
+
+## Summary
+
+Zero-trust secrets management in Harness CI/CD pipelines isn't a single tool or a single configuration flag. It's an architectural commitment: every credential is scoped to the narrowest possible operation, lives for the shortest possible time, and is auditable in full. Vault provides the enforcement engine; Harness provides the orchestration layer; the policies you write are the actual security boundary.
+
+The concrete takeaways:
+
+- **Scope per stage, not per environment.** A build token and a deploy token should have disjoint permission sets, even in the same environment.
+- **Set TTL to stage duration + 15s.** If the token lives longer than the stage, you've lost the security benefit.
+- **Use Vault's implicit-deny model.** Grant only what's needed. Never write deny rules.
+- **Make `renewable: false` the default.** A token that can't be renewed is a token that dies.
+- **Ship every Vault audit log entry to your SIEM.** If you can't see it, you can't prove it.
+- **Wire the retry and idempotency layers to re-request tokens.** Cached tokens in a retry path are a vulnerability.
+- **Encode secret scoping in your pipeline templates.** Teams inherit security configuration without thinking about it.
+
+The end state is a pipeline where the most damaging thing an attacker can do with a stolen token is read one S3 object for 90 seconds. And even *that* requires them to have captured the token in-flight, validated it before expiry, and done it before the stage's next network call. In practice, the window is so small and the scope so narrow that the attack is economically irrational.
+
+That's zero-trust. Not "trust but verify." Not "assume breach." Just: *the token can't do what you're worried about, and it's already gone by the time you're worried.*

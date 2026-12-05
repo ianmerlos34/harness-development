@@ -1,0 +1,554 @@
+---
+title: "Harness: Building a Self-Service Deploy Platform"
+description: "Build a self-service deploy platform on Harness CI/CD for 200+ teams using golden-path pipelines, RBAC wiring, and service-catalog provisioning."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [Platform Engineering, CI/CD, DevOps]
+tags: [Harness CI/CD, self-service platform, golden-path pipeline, RBAC, service catalog]
+keywords: [Harness CI/CD, self-service deploy platform, golden path pipeline design, platform engineering, Kubernetes RBAC, service catalog provisioning, pipeline template library, OPA policy as code]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+# Harness: Building a Self-Service Deploy Platform
+
+Twenty application teams, one shared `deploy.sh`, and a PagerDuty channel that pings at 3 a.m. because somebody's `kubectl apply` clobbered a shared namespace. You know the one. Now scale that to 200+ teams and honestly, you don't have a CI/CD problem anymore — you have an *organisational* one. The platform team turns into a bottleneck, a god-mode admin queue, and the primary author of "why did this break?" postmortems.
+
+This is the architectural deep-dive into how we built a **self-service deploy platform on top of Harness CI/CD** so that 200+ application teams can ship to production without ever opening a Terraform file, touching a Kubernetes cluster, or filing a Jira ticket with "Platform" in the assignee field. We'll walk through the golden-path pipeline design, the RBAC wiring that keeps a junior SRE out of `cluster-admin`, the service-catalog-driven provisioning that turns a YAML form into a fully wired pipeline, and the custom provider glue that makes Harness talk to the tools you're already running.
+
+If you've already read our series on [composable pipeline templates](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/), [zero-downtime pipelines](/posts/2026-11-20-harness-crafting-zero-downtime-pipelines-from-first-commit/), [policy-as-code guardrails](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/), and [pipeline observability](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/), this post is the capstone: the platform layer that makes all of those patterns *enforceable at scale* without a human in the loop.
+
+## Why "Self-Service" Is an Architectural Problem, Not a Permission Problem
+
+The obvious first move in platform engineering is: give every team a Harness project, hand over the admin credentials, and hope for the best. We tried that at 15 teams. By team 30, we'd got 14 different deployment strategies, 6 incompatible K8s provider versions, and a support queue running 200+ tickets per sprint. Ouch.
+
+Self-service in the platform-engineering sense actually means three things at once:
+
+1. **Constrain the surface area.** Teams choose *what* to deploy and *when*, not *how* the infrastructure is configured. The "how" is baked into the golden path. Full stop.
+2. **Provision automatically.** A new service should go from "registered in the catalog" to "has a working pipeline" in under five minutes, with zero platform-engineer touch.
+3. **Enforce policy at the platform layer, not the team layer.** Guardrails aren't optional add-ons you bolt on later; they're the default. Our [policy-as-code approach with OPA and Sentinel](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/) is the enforcement mechanism, but the *wiring* of that enforcement into every pipeline by default? That's the platform's job.
+
+The end result is a platform that feels like a SaaS product to the application team: you fill in a form, hit "Provision," and your pipeline pops up in the Harness UI with the correct stages, the correct RBAC, and the correct guardrails already attached. Done.
+
+## Architecture Overview
+
+The platform sits as a thin orchestration layer between the application teams and the underlying Harness CI/CD engine. Here's the high-level topology:
+
+```{mermaid}
+flowchart TB
+  subgraph Teams
+    A[Team Alpha]
+    B[Team Beta]
+    C["Team 200+"]
+  end
+
+  subgraph PlatformLayer
+    D[Service Catalog<br/>Backstage / Crossplane]
+    E[Provisioning Controller<br/>Kustomize + Harness API]
+    F[RBAC Policy Engine<br/>Harness OAM + Spinnaker]
+    G[Golden-Path Template Registry<br/>Harness Template Library]
+  end
+
+  subgraph Harness
+    H[Harness CI/CD Engine]
+    I[Pipeline Templates]
+    J[Secrets / Vault]
+    K[Policy-as-Code Gate<br/>OPA / Sentinel]
+  end
+
+  subgraph Infra
+    L[Kubernetes Clusters]
+    M[AWS / GCP / Azure]
+    N[Artifact Registry]
+  end
+
+  A -->|YAML form| D
+  B -->|YAML form| D
+  C -->|YAML form| D
+  D --> E
+  E --> G
+  E --> F
+  G --> I
+  F --> H
+  H --> I
+  I --> K
+  K --> H
+  H --> J
+  H --> L
+  H --> M
+  H --> N
+```
+
+Here's the critical insight, and it's the one that took us a while to internalise: **the platform layer never executes a deploy.** It *provisions* the pipeline, *scopes* the permissions, and *verifies* the guardrails. The actual build-test-deploy loop runs entirely inside Harness. This separation is what lets the platform team upgrade Harness, migrate providers, or change deployment strategies without touching a single team's workflow.
+
+## Golden-Path Pipeline Design
+
+### What "Golden Path" Means Here
+
+A golden path isn't a single pipeline. It's a *parameterised family* of pipelines that encode the organisation's best practices as the only available option. The team picks their stack (Java, Node, Go, Python) and their target (EKS, GKE, AKS) from a dropdown. Everything else — the build stage, the test matrix, the canary strategy, the rollback window, the observability hooks — is pre-wired. You don't get to pick. (That's the point.)
+
+We model the golden path as a **three-layer template stack**, building directly on the architecture described in our [composable pipeline templates post](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/):
+
+| Layer | Scope | Example |
+|-------|-------|---------|
+| **L0 – Infrastructure** | Provider credentials, cluster connections, secret stores | `k8s-provider-eu-west-1`, `vault-app-creds` |
+| **L1 – Strategy** | Deployment strategy, canary weights, rollback policy | `canary-10-50-100`, `auto-rollback-5m` |
+| **L2 – Application** | Build command, test suite, artifact format | `mvn package`, `pytest -x`, `docker-image` |
+
+Platform team owns L0 and L1. Application teams own L2. The provisioner composes them. Simple.
+
+### The Provisioned Pipeline Shape
+
+Every team gets a pipeline that looks like this (simplified YAML, as it would appear in the Harness UI):
+
+```yaml
+pipeline:
+  name: "svc-inventory-deploy"
+  stages:
+    - name: build
+      type: CI
+      spec:
+        strategy:
+          type: Parallel
+          steps:
+            - type: StepGroup
+              spec:
+                templateRef: "tpl/l2/build-java-17"   # team-owned
+            - type: StepGroup
+              spec:
+                templateRef: "tpl/l2/publish-artifact"
+    - name: test
+      type: CD
+      spec:
+        strategy:
+          type: Parallel
+          steps:
+            - type: StepGroup
+              spec:
+                templateRef: "tpl/l1/integration-test-suite"
+    - name: deploy-staging
+      type: CD
+      spec:
+        strategy:
+          type: Deploy
+          deployStepGroup:
+            - type: KubernetesDeploy
+              spec:
+                templateRef: "tpl/l1/canary-10-50-100"  # platform-owned
+                providerRef: "k8s-eu-west-1-staging"    # platform-owned
+    - name: verify
+      type: CD
+      spec:
+        strategy:
+          type: Parallel
+          steps:
+            - type: StepGroup
+              spec:
+                templateRef: "tpl/l1/observability-smoke-test"
+    - name: deploy-prod
+      type: CD
+      spec:
+        strategy:
+          type: Deploy
+          deployStepGroup:
+            - type: KubernetesDeploy
+              spec:
+                templateRef: "tpl/l1/canary-10-50-100"
+                providerRef: "k8s-eu-west-1-prod"
+        execution:
+          timeout: "30m"
+        rollback:
+          auto: true
+          window: "5m"
+```
+
+Notice what the team *can't* do. They can't change the canary weights, remove the verify stage, skip the rollback window, or point the deploy at a cluster they don't own. The L1 and L0 template refs are locked by RBAC (more on that in a sec).
+
+### Why This Beats "Copy the YAML and Tweak It"
+
+At 200 teams, copy-paste pipelines produce combinatorial drift. I'm not exaggerating. We measured 34 distinct variations of "what we think is the standard deploy pipeline" across just 60 teams before the platform layer existed. The template stack collapses that to exactly one variation per (L0, L1, L2) combination, and the platform team can update L1 globally — every team's pipeline changes atomically on the next run. No migration script. No "hey, can you update your pipeline?" Slack ping at 5:58 p.m. on a Friday.
+
+## RBAC Wiring: Least Privilege as a Default
+
+### The Problem with Harness Project-Level Roles
+
+Out of the box, Harness gives you project-level roles: `Owner`, `Admin`, `Operator`, `Viewer`. For a single team, fine. For 200 teams sharing a Harness account? That's a security incident waiting to happen. An `Operator` in Project A can see the secret references in Project B if they're in the same account. A `Viewer` in the platform project can read the L0 templates and extract cluster connection strings. Yikes.
+
+### Our RBAC Model
+
+We implemented a four-tier RBAC model that maps to Harness' OAM (Open Authorization Model) and Spinnaker-style role bindings:
+
+```{mermaid}
+flowchart LR
+  subgraph Roles
+    R1[Platform Admin]
+    R2[Platform Operator]
+    R3[Team Lead]
+    R4[Developer]
+    R5[Observer]
+  end
+
+  subgraph Scope
+    S1[Account-wide templates L0/L1]
+    S2[Project: team-alpha]
+    S3[Project: team-beta]
+    S4[Secrets: vault-alpha]
+  end
+
+  R1 -->|"CRUD all"| S1
+  R1 -->|"CRUD all"| S2
+  R1 -->|"CRUD all"| S3
+  R2 -->|"Read + Execute"| S1
+  R2 -->|"Read"| S2
+  R2 -->|"Read"| S3
+  R3 -->|"Read + Execute L2"| S2
+  R3 -->|"Read"| S4
+  R4 -->|"Read + Execute L2"| S2
+  R5 -->|"Read pipeline runs"| S2
+```
+
+The key rules, in plain English:
+
+- **Platform Admins** own L0 and L1 templates, cluster connections, and account-level settings. There are exactly three of them, with MFA and break-glass access. You know who they are.
+- **Platform Operators** can read and execute any pipeline (for debugging, obviously) but cannot modify templates. They're the "on-call" tier.
+- **Team Leads** can create and modify L2 templates *within their own project only*. They can't read L0/L1 templates, so they never see cluster credentials or provider configs.
+- **Developers** can trigger pipeline runs and view logs. That's it. No modifying templates, no adding stages, no changing provider refs.
+- **Observers** (product, QA, security auditors) can view pipeline runs and audit logs but can't trigger anything.
+
+### Wiring It in Harness
+
+The RBAC wiring is done via Harness' native role binding API. When the provisioning controller creates a new project for a team, it also creates the role bindings:
+
+```python
+# provisioner/rbac.py (pseudocode, adapted from our actual controller)
+
+def wire_rbac(harness_client, project_id, team_sso_group):
+    """Bind SSO group to team-scoped roles. Idempotent."""
+
+    # Developers: trigger + view
+    harness_client.roles.bind(
+        role="harness-role:developer",
+        principal=f"sso:{team_sso_group}",
+        scope=f"project:{project_id}",
+        permissions=[
+            "pipeline:trigger",
+            "pipeline:view",
+            "artifact:view",
+        ],
+    )
+
+    # Team Lead: L2 template CRUD within own project
+    harness_client.roles.bind(
+        role="harness-role:team-lead",
+        principal=f"sso:{team_sso_group}-leads",
+        scope=f"project:{project_id}",
+        permissions=[
+            "template:read",       # scoped to L2 prefix only
+            "template:create",
+            "template:update",
+            "template:delete",
+            "pipeline:trigger",
+            "pipeline:view",
+        ],
+    )
+
+    # Critical: explicitly DENY L0/L1 template access
+    harness_client.roles.bind(
+        role="harness-role:team-lead",
+        principal=f"sso:{team_sso_group}-leads",
+        scope="account:",
+        permissions=[],
+        deny=["template:*"],   # no account-level template access
+    )
+```
+
+That last `deny` binding is the piece most teams miss, and it bit us hard before we added it. Harness' default is "allow if not explicitly denied." You *must* explicitly close the account-level template scope, or a Team Lead can `GET /api/templates` at the account level and read your `tpl/l1/canary-10-50-100` definition, which contains the production cluster connection ref. (Not a fun discovery during a security review.)
+
+### The "No `cluster-admin`" Guarantee
+
+Here's a concrete example of why this matters. In our pre-platform setup, a developer on Team 47 had `Operator` on a shared project. They needed to "quickly patch a ConfigMap." So they opened the Harness provider config, found the K8s service-account token, and ran `kubectl auth can-i --list` against the prod cluster. The token had `cluster-admin`. They didn't do anything malicious — genuinely — but the audit trail showed a `cluster-admin` token used from a laptop IP, and the security review took three weeks. Three. Weeks.
+
+With the platform RBAC model, the developer's pipeline runs under a *scoped* service account that the platform controller generates per-project. That SA has `get, list, watch` on `ConfigMap` in the team's namespace, `create, update, delete` on `Deployment` and `Pod` in that namespace, and nothing else. The token never reaches the developer's machine. Problem solved.
+
+## Service-Catalog-Driven Pipeline Provisioning
+
+This is the piece that makes "self-service" actually mean something. Instead of a platform engineer sitting down with a new team and hand-building their project (which, let's be honest, is what most "self-service" platforms quietly become), the team submits a YAML spec to a service catalog. We use Backstage, but the pattern works with Crossplane, a simple API, or even a GitHub Form. The catalog triggers the provisioning controller, and the pipeline appears.
+
+### The Service Spec
+
+Each team fills in a form (or edits a YAML file in their repo). Here's a realistic spec:
+
+```yaml
+# .catalog/svc-inventory.yaml
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: svc-inventory
+  title: Inventory Service
+  description: Manages warehouse stock levels
+  tags:
+    - tier-2
+    - java
+spec:
+  type: service
+  owner: team-inventory
+  lifecycle: production
+
+  # --- Platform provisioning fields ---
+  provision:
+    runtime: java-17
+    language: java
+    build_tool: maven
+    target_cluster:
+      region: eu-west-1
+      tier: production
+    deployment_strategy: canary          # canary | blue-green | rolling
+    canary_weights: [10, 50, 100]       # only if strategy=canary
+    rollback_window: 5m
+    environments: [staging, prod]
+    secrets_scope: vault/team-inventory
+    observability:
+      metrics: prometheus
+      tracing: jaeger
+      logging: loki
+```
+
+### The Provisioning Controller
+
+The controller is a small Go service (or a Python FastAPI app, if you prefer — we went with Go for the concurrency primitives) that watches the catalog for `provision` blocks and orchestrates the following steps:
+
+```{mermaid}
+sequenceDiagram
+    participant Dev as Developer
+    participant Cat as Service Catalog
+    participant Ctrl as Provisioning Controller
+    participant H as Harness API
+    participant V as Vault
+    participant SSO as SSO / IdP
+
+    Dev->>Cat: Submit svc-inventory.yaml
+    Cat->>Ctrl: Webhook: new/updated component
+    Ctrl->>Ctrl: Validate spec (JSON Schema + policy)
+    Ctrl->>H: POST /api/projects (create project)
+    H-->>Ctrl: project_id
+    Ctrl->>H: POST /api/templates (bind L0, L1)
+    Ctrl->>H: POST /api/templates (create L2 from spec)
+    Ctrl->>H: POST /api/pipelines (compose pipeline)
+    Ctrl->>V: Create vault path /team-inventory
+    Ctrl->>SSO: Read group membership for team-inventory
+    Ctrl->>H: POST /api/roles (bind RBAC)
+    Ctrl->>H: POST /api/pipelines (enable + schedule)
+    Ctrl->>Cat: Update component status: "provisioned"
+    Cat-->>Dev: "Pipeline is live: harness.io/pipelines/svc-inventory-deploy"
+```
+
+The entire flow takes 90–120 seconds in our production setup. The developer sees the pipeline in the Harness UI, triggers a test run, and is shipping. No ticket. No waiting.
+
+### Validation: The Spec Is a Contract
+
+The provisioning controller validates the spec against two things before it touches Harness:
+
+1. **JSON Schema** — structural validation. `deployment_strategy` must be one of `canary`, `blue-green`, `rolling`. `canary_weights` must be an array of three integers summing to 100. `region` must be in the allowed set. Boring, but it catches 80% of garbage-in problems.
+
+2. **OPA policy** — organisational policy. For example: "Tier-2 services cannot deploy to `eu-central-1`" or "Services with `lifecycle: production` must specify `rollback_window`." This is the same [OPA/Sentinel policy engine](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/) we use at deploy time, applied at provision time. If the spec violates policy, the controller returns a structured error:
+
+```json
+{
+  "error": "policy_violation",
+  "rule": "tier2-region-restriction",
+  "message": "Tier-2 services cannot target region 'eu-central-1'. Allowed: ['eu-west-1', 'us-east-1'].",
+  "remediation": "Change target_cluster.region or request a policy exception from platform-lead."
+}
+```
+
+This kills the "provisioned and then discovered the cluster doesn't exist" class of bugs at the door.
+
+### Idempotency and Drift Detection
+
+The controller is idempotent. If a team updates their spec (say, changes `canary_weights` from `[10, 50, 100]` to `[5, 25, 50, 100]`), the controller diffs the current pipeline against the desired state and issues only the necessary `PATCH` calls to the Harness API. We use a content-hash in the Harness pipeline's `metadata.annotations` to detect drift: if someone manually edits the pipeline in the Harness UI, the next catalog sync will flag it and (depending on policy) either revert it or alert the platform team.
+
+This is where our [pipeline observability work](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/) pays off. The controller's own API calls are logged with structured telemetry, so we can query "which pipelines were modified outside the controller in the last 24 hours" in a single Grafana query. No more "who changed this?!" threads in Slack.
+
+## Custom Provider Glue: Making Harness Talk to Your Stack
+
+Harness ships with first-class providers for AWS, GCP, Azure, Kubernetes, and a handful of others. In practice, though, every organisation has at least two or three tools that don't fit neatly into a provider. Ours:
+
+- A custom artifact registry (we run a Nexus instance with custom authentication)
+- An internal feature-flag service that must be updated *before* the new deployment goes live
+- A legacy SOAP-based config-push system that the deploy pipeline must call
+- A compliance reporting API that must receive a notification after every production deploy
+
+This is where the **custom provider glue** comes in. Harness doesn't have a "custom provider" plugin system in the traditional sense, but it does have three extension points that cover 90% of these cases:
+
+### 1. Shell / Script Steps with Provider Context
+
+The simplest glue: a `Shell` step that uses the environment variables Harness injects for the active provider. For example, to push config to the legacy SOAP endpoint:
+
+```yaml
+# Inside a CD stage, between "deploy" and "verify"
+- type: Shell
+  spec:
+    command: |
+      /opt/platform/bin/push-config \
+        --service "$HARNESS_PIPELINE_NAME" \
+        --version "$HARNESS_ARTIFACT_VERSION" \
+        --endpoint "https://config-legacy.internal:8443/push" \
+        --token "$VAULT_LEGACY_CONFIG_TOKEN"
+    timeout: "120s"
+```
+
+The `VAULT_LEGACY_CONFIG_TOKEN` is injected by Harness' secret manager from the team's Vault path. The developer never sees the token. (And should never need to.)
+
+### 2. Harness Connectors as "Provider Abstraction"
+
+For tools that have an API but no native Harness provider, you create a **connector** (a generic HTTP connector) and reference it in a `StepGroup` template. The connector holds the base URL and auth. The step template holds the API call logic. This keeps credentials out of the pipeline YAML.
+
+```yaml
+# L1 template: tpl/l1/feature-flag-update
+type: StepGroup
+spec:
+  steps:
+    - type: Curl
+      spec:
+        url: "{{connector.feature_flag_api}}/api/v2/flags/{{pipeline.service}}/activate"
+        method: POST
+        headers:
+          Authorization: "Bearer {{connector.feature_flag_api.token}}"
+        body: '{"version": "{{pipeline.artifact_version}}"}'
+        timeout: "30s"
+        failureAction: Fail
+```
+
+The `connector.feature_flag_api` reference is resolved at runtime by Harness. The token lives in the connector, not in the template. The platform team can rotate the token in one place and every pipeline picks up the new value. No more "hey, can you update the token in your pipeline?" — because the token was never in the pipeline.
+
+### 3. Custom Webhook + Controller for Complex Orchestration
+
+For multi-step integrations (e.g., "update feature flag → wait for canary to stabilise → update config → notify compliance API"), a single `Curl` step isn't going to cut it. We write a small **glue service** (a Go binary, ~200 lines) that the pipeline calls as a single step:
+
+```bash
+# The pipeline just calls this:
+curl -X POST https://platform-glue.internal/orchestrator \
+  -H "Authorization: Bearer $PLATFORM_GLUE_TOKEN" \
+  -d '{
+    "pipeline": "svc-inventory-deploy",
+    "artifact": "1.23.4",
+    "steps": ["feature_flag", "config_push", "compliance_notify"]
+  }'
+```
+
+The glue service executes the steps in order, with retries, timeouts, and structured logging. It reports back to Harness via the step's exit code and stdout (which Harness captures as the step log). This keeps the pipeline YAML clean and the complex logic in a versioned, testable codebase. Much nicer than a 40-line bash script with `set -e` and a prayer.
+
+### Provider Glue: Common Mistakes
+
+| Mistake | Symptom | Fix |
+|---------|---------|-----|
+| Hardcoding credentials in a Shell step | Token rotation requires editing 200 pipelines | Use connectors or Vault secret refs |
+| No timeout on the glue step | Pipeline hangs for 45 min when the legacy API is down | Set `timeout: "120s"` and `failureAction: Fail` |
+| Glue service has no idempotency key | Retried steps double-fire the config push | Include `pipeline_run_id` in the API call; the glue service deduplicates |
+| Glue service is a single binary on one VM | SPOF; 200 teams' deploys queue behind one crash | Run as a 3-replica Deployment; the pipeline retries on 5xx |
+| No structured logging from the glue service | Can't correlate a failed deploy with the glue step | Log with `pipeline_id`, `stage`, `step_index`; ship to Loki |
+
+## The "No-Infra" Experience: A Day in the Life
+
+Let's walk through what a developer on Team 47 actually does, end to end, after the platform is in place. This is the part that sells it to leadership.
+
+**Monday, 9:14 a.m.** — Priya opens her laptop, goes to the Backstage catalog, and sees her team's service `svc-inventory` with a green "Pipeline: Active" badge. She clicks through to the Harness pipeline page. The pipeline has five stages: Build → Test → Deploy Staging → Verify → Deploy Prod. She can't see the cluster connection details, the canary weights, or the Vault paths. She sees her own L2 build template (Maven, Java 17) and the stage names. That's all she needs.
+
+**9:16 a.m.** — She merges her PR. Harness triggers the pipeline automatically (webhook). The build stage runs the L2 template: `mvn clean package -P ci`. The test stage runs the L1 integration test suite. Both pass in 4 minutes.
+
+**9:20 a.m.** — The Deploy Staging stage runs. The L1 canary template kicks in: 10% of traffic to the new pod, 30-second wait, health check, 50% traffic, 30-second wait, 100% traffic. All green. The Verify stage runs the observability smoke test (checks that Prometheus metrics are flowing, Jaeger traces are being emitted, Loki logs are being ingested). Green.
+
+**9:24 a.m.** — The Deploy Prod stage runs the same canary sequence against the production cluster. The auto-rollback window is 5 minutes. If error rate exceeds 2% or p99 latency exceeds 800ms, the pipeline rolls back automatically. In this case, all green. The compliance notification fires. Priya gets a Slack message: "✅ svc-inventory 1.23.4 deployed to prod in 4m 12s. [Pipeline log](link)."
+
+Total time Priya spent on deploy: **zero minutes of manual work.** She didn't touch Terraform, didn't open kubectl, didn't file a ticket, didn't wait for a platform engineer. The [zero-downtime pipeline pattern](/posts/2026-11-20-harness-crafting-zero-downtime-pipelines-from-first-commit/) ran behind the scenes, the [policy-as-code gates](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/) checked the deploy, and the [observability hooks](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/) confirmed the service was healthy. She went back to her feature work.
+
+## Scaling to 200+ Teams: Operational Considerations
+
+### Harness Account Topology
+
+At 200+ teams, a single Harness account with 200 projects hits practical limits on the Harness UI (the project list gets sluggish, template resolution gets expensive). What we recommend:
+
+- **One Harness account per environment boundary** (e.g., `harness-prod`, `harness-nonprod`), not per team.
+- **Projects per team**, but grouped under an "environment" scope. This keeps the account-level template library (L0, L1) shared and the project-level L2 templates isolated.
+- **Harness Enterprise** (or equivalent) for the OAM RBAC features, template versioning, and the API rate limits that 200 teams will absolutely hit during a coordinated deploy window.
+
+### Template Versioning and Rollback
+
+L1 templates are versioned. When the platform team updates the canary strategy (say, changes the wait time from 30s to 60s), they publish `tpl/l1/canary-10-50-100:v2`. The provisioning controller updates all 200 projects to point at `v2`. If the new version causes issues, the controller rolls back all projects to `v1` in a single API call. No per-team remediation. No "sorry, can everyone re-point their pipeline?" thread.
+
+### Rate Limiting and Throttling
+
+200 teams deploying simultaneously (e.g., after a shared dependency update — it happens more than you'd think) will hit the Harness API rate limit and the underlying cluster's admission controller. The platform layer adds a **deploy queue**:
+
+```python
+# provisioner/queue.py (conceptual)
+
+class DeployQueue:
+    """Per-cluster FIFO queue with concurrency cap."""
+
+    def __init__(self, cluster_id: str, max_concurrent: int = 5):
+        self.cluster_id = cluster_id
+        self.max_concurrent = max_concurrent
+        self._queue = asyncio.Queue()
+
+    async def submit(self, pipeline_run_id: str, priority: int = 0):
+        """Enqueue a deploy. Returns position in queue."""
+        await self._queue.put((priority, pipeline_run_id))
+        return self._queue.qsize()
+
+    async def dispatch(self, harness_client):
+        """Pop and trigger, respecting concurrency cap."""
+        active = 0
+        while active < self.max_concurrent:
+            priority, run_id = self._queue.get_nowait()
+            await harness_client.pipelines.trigger(run_id)
+            active += 1
+```
+
+Each cluster has a `max_concurrent` cap (we use 5 for prod, 10 for staging). Pipelines that can't be admitted wait in the queue with a visible position, so the developer sees "Position 3 in queue, estimated wait: 2 min" instead of just… a timeout. Much better UX.
+
+### Audit and Compliance
+
+Every pipeline run is logged with: who triggered it, what artifact was deployed, which templates were used (with versions), what the canary metrics were, and whether the policy gates passed. This log is shipped to a WORM-compliant store (we use AWS S3 Object Lock) and retained for 7 years. The [pipeline observability telemetry](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/) feeds into the same store, so the audit trail includes not just "deploy succeeded" but "deploy succeeded with p99=234ms, error_rate=0.02%, canary stages: 10%→50%→100% over 2m10s." Our compliance team is very happy about this.
+
+## Common Mistakes and How to Avoid Them
+
+1. **Treating the platform as a project, not a product.** The platform team's job is to ship the platform (the provisioning controller, the template library, the RBAC wiring) with the same rigor as an application team ships their service. If your platform team doesn't have a CI/CD pipeline for the platform itself, you've already lost.
+
+2. **Letting teams "just add one more step."** The moment a team can add a custom Shell step between Deploy and Verify, the golden path is broken. If they need a custom step, the answer is a new L2 template, not an inline edit. Enforce this with RBAC: the `pipeline:update` permission is scoped to L2 template refs only.
+
+3. **Skipping the validation layer.** A service catalog without schema validation and policy checks is just a fancy source of "it provisioned but doesn't work" tickets. Validate the spec *before* touching Harness. Always.
+
+4. **Assuming Harness' default RBAC is sufficient.** It isn't. The default `Operator` role is too broad. You need the explicit deny bindings described above, or you'll be writing a postmortem you didn't ask for.
+
+5. **Building the glue as a monolith.** The custom provider glue should be a set of small, independently deployable services (one per integration), not a 5,000-line script. When the legacy config-push API changes its schema, you want to update one 200-line service, not grep through a monolith at 2 a.m.
+
+6. **Ignoring the "first 5 minutes" experience.** The new team onboards by filling in a YAML form. If that form has 40 fields, 6 of which have confusing descriptions, and the provisioning takes 10 minutes with no progress indicator, they'll go back to copy-pasting a colleague's pipeline. Keep the form to 12 fields or fewer, provide sensible defaults, and show a progress bar. Small thing, huge impact.
+
+## Summary: What You Need to Build
+
+| Component | Technology | Ownership | Effort |
+|-----------|-----------|-----------|--------|
+| Golden-path template library (L0/L1/L2) | Harness Template Library | Platform team | 2–3 sprints |
+| RBAC wiring (OAM + SSO groups) | Harness API + IdP | Platform team | 1 sprint |
+| Service catalog (spec intake) | Backstage / Crossplane / custom API | Platform team | 1–2 sprints |
+| Provisioning controller | Go / Python + Harness API | Platform team | 2–3 sprints |
+| Policy-as-code (provision + deploy) | OPA / Sentinel | Platform + Security | 1–2 sprints |
+| Custom provider glue | Go services + Harness connectors | Platform team | 1 sprint per integration |
+| Deploy queue / throttling | Async queue + Harness API | Platform team | 1 sprint |
+| Observability + audit | Harness telemetry + Loki + S3 | Platform + SRE | 1 sprint |
+| Team onboarding docs + self-service UI | Backstage / Harness UI | Platform team | 1 sprint |
+
+Total: roughly **12–16 sprints** (6–8 months) for a team of 3–4 platform engineers to go from zero to 200-team self-service. The critical path is the template library and the provisioning controller; everything else can be iterated on in parallel.
+
+## Actionable Takeaways
+
+- **Start with the template library.** Even if you don't have the full provisioning controller yet, a well-structured L0/L1/L2 template stack (as described in our [composable templates post](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/)) will eliminate 80% of pipeline drift in the first two weeks. Low-hanging fruit.
+- **Wire RBAC before you scale to 10 teams.** The explicit deny bindings are cheap to add now and expensive to retrofit at 200 teams. Trust me on this one.
+- **Make the spec a contract.** Validate the service spec with JSON Schema + OPA before the provisioning controller touches Harness. A 20-line schema file saves hundreds of support tickets.
+- **Keep the glue thin.** One 200-line service per integration, behind a connector, with idempotency keys and structured logging. Resist the urge to put business logic in the pipeline YAML. You'll regret it.
+- **Measure the "time to first deploy."** The success metric for a self-service platform is not "number of pipelines created" but "median time from 'new service registered' to 'first production deploy completed.'" Ours went from 3 days (platform ticket queue) to 11 minutes (catalog submit → pipeline live → first deploy). That's the number that matters. That's the one that gets you the budget for sprint 17.
+
+The goal isn't to make Harness more powerful. The goal is to make Harness *invisible* — a well-oiled engine under the hood that 200 teams can drive without ever looking under the bonnet. That's what a self-service deploy platform actually is: not a tool, but a **contract** between the platform team and every application team, enforced by code, not by Slack messages.

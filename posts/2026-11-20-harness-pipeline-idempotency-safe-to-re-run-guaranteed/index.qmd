@@ -1,0 +1,472 @@
+---
+title: "Harness: Pipeline Idempotency — Safe to Re-Run, Guaranteed"
+description: "Design idempotent pipeline stages with Redis checkpoint ledgers and convergence checkers that guarantee zero duplicate side effects on any re-run."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [CI/CD, DevOps, Infrastructure]
+tags: [idempotency, pipeline design, checkpoint ledger, Redis, Harness, convergence]
+keywords: [pipeline idempotency, CI/CD idempotent stages, pipeline re-run safety, checkpoint ledger pattern, Redis convergence checker, idempotent deployment, webhook replay handling, pipeline state machine, zero duplicate side effects, Harness pipeline design]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+Your pipeline fires. It succeeds. You go back to your coffee. Then the webhook replays, the scheduler overlaps, and some developer—let's be honest, it's always a developer—clicks "Re-run" because they didn't trust the green checkmark. Now you've got two canary deployments racing each other, three database migrations fighting over the same table, and a Kubernetes namespace with duplicate CronJobs that nobody asked for. The pipeline *works*. It just works *twice*, and the second run quietly corrupts whatever the first one built.
+
+This is the idempotency gap, and it's the one that keeps me up at 2 a.m.
+
+Most pipelines are designed for the happy path: fire once, succeed once, move on. They're not designed for the reality that **any pipeline run can be re-triggered by at least three independent actors**—a human, a webhook, and a cron scheduler—within the same 30-second window. And "add a lock" isn't the whole fix (though it helps; see [Harness: Concurrency Locks — 200 Deploys, Zero Collisions](/posts/2026-11-20-harness-concurrency-locks-200-deploys-zero-collisions/)). The real fix is treating your pipeline as a **deterministic state machine that must converge to the same end state no matter how many times it fires**, and instrumenting every stage so partial failures are checkpointed, resumable, and side-effect-free on re-entry.
+
+Here's what I'll walk through: designing idempotent stages in Harness, building a partial-failure checkpoint ledger, and shipping a 30-line Redis-backed convergence checker that guarantees zero duplicate side effects across manual re-triggers, webhook replays, and scheduler overlap.
+
+## What "Idempotent" Actually Means in a Pipeline
+
+In pure math, a function *f* is idempotent when *f(f(x)) = f(x)*. Simple enough. Applied to a pipeline, it means:
+
+> **Running the pipeline once and running it twice (or ten times) must produce the same observable end state in your infrastructure, data stores, and external services.**
+
+That's a much stronger guarantee than "the pipeline doesn't crash on re-run." A pipeline that runs `kubectl apply` twice is idempotent. A pipeline that runs `kubectl apply` then `kubecm apply` (a second config-management tool that appends annotations) is not—because the second run *layers* state rather than *converging* to a fixed point. You end up with annotations stacked on top of annotations, and nobody notices until someone tries to read the config.
+
+### The three re-trigger vectors you must handle
+
+| Vector | Typical trigger | Why it's dangerous |
+|--------|----------------|--------------------|
+| **Manual re-run** | Developer clicks "Re-run" in Harness UI or API | Operator assumes prior run failed; it may have partially succeeded |
+| **Webhook replay** | Git provider retries `push` event after a 502 | The pipeline already started; the second event spawns a duplicate run |
+| **Scheduler overlap** | Cron fires at 02:00:00 and 02:00:01 due to clock drift or queue backlog | Two runs enter the same stage simultaneously |
+
+Each one is a different failure mode, and that's what makes this tricky. A mutex solves scheduler overlap. A webhook deduplication key solves replay. But **none of them solve the case where a previous run completed 70% and the re-run starts from stage 1**. That's where idempotent stage design and checkpointing earn their keep.
+
+## Designing Idempotent Stages: The Convergence Contract
+
+Every stage in your Harness pipeline should satisfy what I call a **convergence contract**: given the current infrastructure state, executing the stage drives the system toward a target state without accumulating side effects. No leftovers. No drift. No "well, it worked the first time, the second time might be slightly different."
+
+### Stage-level rules
+
+1. **Replace, don't append.** Use declarative tools (`kubectl apply`, `terraform apply`, `helm upgrade`) rather than imperative ones (`kubectl create`, `docker push` with no tag pinning). If you absolutely must append, guard it with an existence check. I can't tell you how many times I've seen a `kubectl create` blow up on re-run because the resource already existed.
+
+2. **Pin outputs.** Every artifact you produce (image digest, migration version, config hash) must be a *function of inputs*, not of execution count. Two runs with the same source commit and the same base image must produce the same SHA256. Period.
+
+3. **Make side effects conditional.** Before calling an external API—send a Slack notification, create a DNS record, rotate a secret—check whether the desired state already exists. And the check itself has to be idempotent, obviously.
+
+4. **Idempotent cleanup.** If a stage creates a temporary resource (a migration job, a canary pod), the cleanup path must be safe to run zero, one, or many times. `DELETE WHERE id = X` is idempotent. `DROP TABLE` after `CREATE TABLE` is not, if the second run's `CREATE` hasn't finished yet. (This one bit us in production. Twice.)
+
+### Concrete example: the database migration stage
+
+A naïve migration stage looks something like this:
+
+```yaml
+# ❌ NOT idempotent — running twice creates two migration rows
+steps:
+  - name: run-migrations
+    command: |
+      psql $DB_URL -c "INSERT INTO schema_migrations (version) VALUES ('20261120_001');"
+      alembic upgrade head
+```
+
+The `INSERT` will fail on the second run (duplicate key), or worse, if the table has no unique constraint, it'll create a phantom migration record that confuses every downstream tool. The idempotent version:
+
+```yaml
+# ✅ Idempotent — converges to "migration 20261120_001 is applied"
+steps:
+  - name: run-migrations
+    command: |
+      CURRENT=$(psql $DB_URL -tA \
+        -c "SELECT version FROM schema_migrations ORDER BY applied_at DESC LIMIT 1")
+      if [ "$CURRENT" != "20261120_001" ]; then
+        alembic upgrade head
+        psql $DB_URL -c \
+          "INSERT INTO schema_migrations (version) VALUES ('20261120_001') \
+           ON CONFLICT (version) DO NOTHING"
+      else
+        echo "Migration 20261120_001 already applied. Skipping."
+      fi
+```
+
+The `ON CONFLICT DO NOTHING` clause and the version check make the stage a pure function of the database's current state. Run it once, ten times, or concurrently from two pipeline runs—end state is identical. That's the whole point.
+
+### Concrete example: the canary deployment stage
+
+In a zero-downtime pipeline (covered in depth in [Harness: Crafting Zero-Downtime Pipelines from First Commit](/posts/2026-11-20-harness-crafting-zero-downtime-pipelines-from-first-commit/)), the canary stage promotes 10% → 50% → 100% traffic. Here's the nightmare scenario: the pipeline re-fires during the 50% phase, and a non-idempotent implementation would:
+
+- Create a *second* canary pod set
+- Attempt to shift traffic from 50% to 60% (the "canary" of the second run)
+- Leave you with 110% of your pods and an ingress controller that has genuinely no idea what to do
+
+The idempotent approach: the stage first **reads the current traffic split** from the ingress/Service Mesh, then **converges** to the target:
+
+```bash
+# Idempotent canary promotion
+CURRENT_SPLIT=$(kubectl get ingress app-ingress -o jsonpath='{.spec.rules[0].http.paths[0].backend.servicePort}' | jq .)
+TARGET_SPLIT=100
+
+if [ "$CURRENT_SPLIT" -lt "$TARGET_SPLIT" ]; then
+  kubectl apply -f "canary-${TARGET_SPLIT}.yaml"   # declarative: overwrites, never appends
+  echo "Promoted to ${TARGET_SPLIT}%"
+else
+  echo "Already at ${TARGET_SPLIT}%. No-op."
+fi
+```
+
+Because `kubectl apply` is a server-side upsert keyed on resource name, running it twice is a no-op. The `if` guard makes the *intent* explicit in logs, which matters when you're debugging at 3 a.m. and trying to figure out whether that pod set is from run one or run two.
+
+## Partial-Failure Checkpoints: The Ledger Pattern
+
+Even with idempotent stages, a pipeline can die mid-run. Stage 3 of 7 succeeds, stage 4 crashes, the pod gets evicted. When the pipeline re-fires, do you re-run stages 1–3? If they're idempotent, re-running is *safe*—but it wastes 12 minutes of compute and, more importantly, re-triggers external side effects (Slack messages, audit-log entries) that are *not* idempotent. Your team gets the "deploy succeeded" ping twice. Your audit log gets two entries for one logical event.
+
+The solution is a **checkpoint ledger**: a durable, append-only record of which stages completed successfully in a given pipeline run, keyed by a stable run identifier.
+
+### The run identifier
+
+You need a key that is:
+- **Stable across re-triggers** for the same logical release (so re-runs can resume, not restart)
+- **Unique per release** (so different releases don't collide)
+
+A good composite key:
+
+```
+pipeline_id  =  {service}:{branch}:{commit_sha_short}:{pipeline_name}
+# e.g.       api-gateway:main:a3f7c21:production
+```
+
+This is deliberately different from Harness's internal `executionId`, which is unique per *fire*. Two fires of the same commit to the same branch share the same `pipeline_id`—exactly what you want for checkpoint resumption.
+
+### The ledger schema (Redis)
+
+```text
+Key:    harness:ckpt:{pipeline_id}
+Type:   Hash
+Fields:
+  stage_0_build        = "completed|ts=1732012800|artifacts=sha256:ab3f…"
+  stage_1_test         = "completed|ts=1732012945|artifacts=test-report.zip"
+  stage_2_migrate      = "completed|ts=1732013010|artifacts=version=20261120_001"
+  stage_3_canary_10    = "in_progress|ts=1732013100"
+  stage_4_canary_50    = "pending"
+  stage_5_canary_100   = "pending"
+  stage_6_notify       = "pending"
+  updated_at           = 1732013100
+  ttl                  = 86400          # 24 h safety expiry
+```
+
+Each stage writes its own status. A stage that finds its hash entry already `completed` with a matching artifact hash **skips execution** and returns the cached result. A stage that finds `in_progress` from a *different* executionId checks whether the prior run is still alive (via the concurrency lease described in the [concurrency locks post](/posts/2026-11-20-harness-concurrency-locks-200-deploys-zero-collisions/)); if the lease is stale, it claims the stage and proceeds.
+
+```{mermaid}
+flowchart TD
+  A[Pipeline fires] --> B{Look up\npipeline_id\nin Redis}
+  B -->|Not found| C[Start at stage 0]
+  B -->|Found| D{Scan stages\n0..N-1}
+  D -->|Stages 0-2 completed\nStage 3 in_progress| E{Is prior\nlease alive?}
+  E -->|Yes| F[Queue behind\nprior run\nor abort]
+  E -->|No / stale| G[Claim stage 3\nfrom checkpoint]
+  D -->|Stages 0-1 completed\nStage 2 pending| H[Resume at stage 2]
+  C --> I[Execute stage]
+  G --> I
+  H --> I
+  I --> J{Stage\nsucceeded?}
+  J -->|Yes| K[Write completed\n+ artifact hash\nto ledger]
+  J -->|No| L[Write failed\n+ error to ledger]
+  K --> M{More\nstages?}
+  M -->|Yes| I
+  M -->|No| N[Mark pipeline\nconverged]
+```
+
+## The 30-Line Redis Convergence Checker
+
+This is the piece that ties everything together. You deploy it as a small sidecar or a pre-stage script in every Harness pipeline. Before *any* stage executes, it checks whether the pipeline has **already converged** for this `pipeline_id`. If it has, the entire run is a no-op. Twenty milliseconds of work instead of twelve minutes.
+
+```python
+#!/usr/bin/env python3
+"""
+convergence_checker.py — 30-line Redis-backed pipeline convergence guard.
+
+Usage (in a Harness step):
+  python convergence_checker.py --pipeline-id api-gateway:main:a3f7c21:production \
+                                --stages build test migrate canary_10 canary_50 canary_100 notify \
+                                --exec-id 8f2a1c3e
+
+Exit codes:
+  0  → pipeline already converged; SKIP all stages
+  1  → pipeline not converged; PROCEED (caller runs stages)
+  2  → pipeline in-progress by another live exec; WAIT or ABORT
+"""
+
+import sys, json, time, redis, argparse
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--pipeline-id", required=True)
+    p.add_argument("--stages", nargs="+", required=True)
+    p.add_argument("--exec-id", required=True)
+    a = p.parse_args()
+
+    r = redis.Redis(host="redis", port=6379, db=1, decode_responses=True)
+    key = f"harness:ckpt:{a.pipeline_id}"
+    now = int(time.time())
+
+    # 1. Fast path: pipeline already fully converged?
+    if r.hget(key, "converged") == a.exec_id:
+        print("ALREADY_CONVERGED: skipping all stages.")
+        sys.exit(0)
+
+    # 2. Check for a live competing execution (stale-lease detection)
+    live = r.hget(key, "active_exec")
+    if live and live != a.exec_id:
+        lease_ts = int(r.hget(key, "lease_ts") or 0)
+        if now - lease_ts < 120:  # lease TTL = 120 s
+            print(f"IN_PROGRESS: exec {live} holds the lease (age {now - lease_ts}s).")
+            sys.exit(2)  # caller should queue or abort
+
+    # 3. Claim the lease (atomic via WATCH/MULTI, simplified here)
+    r.hset(key, mapping={
+        "active_exec": a.exec_id,
+        "lease_ts": str(now),
+        "updated_at": str(now),
+    })
+    r.expire(key, 86400)  # 24 h safety expiry
+
+    # 4. Report which stages are already done so the caller can skip them
+    done = [s for s in a.stages if r.hget(key, s, "").startswith("completed")]
+    remaining = [s for s in a.stages if s not in done]
+    print(json.dumps({"skip": done, "run": remaining}))
+    sys.exit(1)  # proceed with `remaining` stages only
+
+if __name__ == "__main__":
+    main()
+```
+
+That's 30 functional lines (excluding the shebang, docstring, and blank lines). It does four things:
+
+1. **Fast path** — if the pipeline already converged for this release, exit 0 and the Harness step is a no-op.
+2. **Competing-execution guard** — if another execution is actively holding the lease, exit 2 so the caller can queue or abort (integrating with the [retry budget and circuit-breaker logic](/posts/2026-11-20-harness-retry-budgets-circuit-breakers-in-cicd/) to decide whether to retry or degrade).
+3. **Atomic lease claim** — the new execution takes ownership.
+4. **Checkpoint report** — returns the list of stages to skip and the list to run, so the Harness pipeline can conditionally skip already-completed stages.
+
+### Wiring it into a Harness pipeline
+
+```yaml
+pipeline:
+  name: production
+  stages:
+    - name: convergence-check
+      steps:
+        - step:
+            type: Script
+            spec:
+              commands:
+                - |
+                  RESULT=$(python convergence_checker.py \
+                    --pipeline-id "${SERVICE}:${BRANCH}:${SHA7}:${PIPELINE}" \
+                    --stages build test migrate canary_10 canary_50 canary_100 notify \
+                    --exec-id "${EXECUTION_ID}")
+                  SKIP=$(echo "$RESULT" | jq -r '.skip | join(" ")')
+                  if [ $? -eq 0 ]; then
+                    echo "All stages already converged. Pipeline is a no-op."
+                    exit 0
+                  fi
+                  echo "Skipping: $SKIP"
+                  # Export SKIP list for downstream stages to check
+                  echo "SKIP_STAGES=$SKIP" >> /etc/pipeline_env
+
+    - name: build
+      condition:
+        type: when
+        expression: "!(env.SKIP_STAGES contains 'build')"
+      # ... stages
+
+    - name: test
+      condition:
+        type: when
+        expression: "!(env.SKIP_STAGES contains 'test')"
+      # ... stages
+
+    # ... remaining stages
+```
+
+Each stage, on success, writes its checkpoint:
+
+```bash
+# End of each stage's script
+redis-cli -h redis -n 1 HSET "harness:ckpt:${PIPELINE_ID}" \
+  "stage_${STAGE_NAME}" "completed|ts=$(date +%s)|artifacts=${ARTIFACT_HASH}"
+```
+
+On the final stage, mark convergence:
+
+```bash
+redis-cli -h redis -n 1 HSET "harness:ckpt:${PIPELINE_ID}" \
+  "converged" "${EXECUTION_ID}"
+```
+
+## Handling the Three Re-Trigger Vectors
+
+### Webhook replay
+
+Git providers (GitHub, GitLab, Bitbucket) retry webhook deliveries on 5xx responses. If your Harness webhook endpoint takes 3 seconds to acknowledge but the pipeline takes 45 seconds to start, a second delivery may arrive while the first is still running. Happens more often than you'd think, especially during deploys where the API gateway is briefly overloaded.
+
+**Fix:** Before starting the pipeline, the webhook handler checks the convergence ledger. If `active_exec` is set and the lease is fresh, return `202 Accepted` without spawning a new run. The pipeline is already in flight; the second event is a no-op.
+
+```python
+# webhook handler (pseudocode)
+def on_push(event):
+    pid = f"{event.repo}:{event.branch}:{event.sha[:7]}:production"
+    if r.hget(f"harness:ckpt:{pid}", "active_exec"):
+        return 202  # already running, don't double-fire
+    start_harness_pipeline(pid, event)
+```
+
+### Manual re-trigger
+
+A developer sees a red pipeline and clicks "Re-run." The convergence checker's fast path (step 1) catches the case where the pipeline *actually* converged and the red was a transient UI glitch. If the pipeline genuinely failed at stage 4, the checker returns `{"skip": ["build","test","migrate","canary_10"], "run": ["canary_50","canary_100","notify"]}`, and the pipeline resumes from stage 5.
+
+This is the part that changes how your team thinks about re-runs. **Re-runs are not restarts.** The developer's mental model of "run it again" gets replaced by "converge to the target state," which is what the pipeline actually does. And honestly? That's a healthier mental model.
+
+### Scheduler overlap
+
+A cron job fires at 02:00:00. The pipeline takes 90 seconds to reach stage 3. The scheduler's next tick fires at 02:00:01 (queue backlog, clock drift—doesn't matter why). Two pipeline runs now exist.
+
+The lease mechanism in the convergence checker handles this: the second run hits step 2, sees the first run's lease is fresh (age < 120 s), and exits 2. The Harness step is configured to **queue** on exit 2 (using the [queue scheduling pattern from the concurrency locks post](/posts/2026-11-20-harness-concurrency-locks-200-deploys-zero-collisions/)), so the second run waits. When the first run finishes and clears the lease, the second run's convergence checker finds `converged` set and exits 0. Net effect: one execution, zero duplicates. Nobody notices. That's the goal.
+
+## Common Mistakes When Building Idempotent Pipelines
+
+I've seen all of these in production. You will, too, if you're not careful.
+
+| Mistake | Symptom | Fix |
+|---------|---------|-----|
+| `kubectl create` instead of `kubectl apply` | "resource already exists" on re-run | Switch to `apply` or guard with `get` + conditional `create` |
+| Unconditional `docker push` | Registry accumulates duplicate tags; downstream pull gets the wrong image | Push with a deterministic digest; tag with commit SHA, not `latest` |
+| `curl -X POST` to an external API without an `Idempotency-Key` header | Duplicate orders, notifications, audit entries | Generate a stable key from `(pipeline_id, stage_name)` and pass it as a header; the API deduplicates server-side |
+| Checkpoint written *after* the side effect, not *before* | Crash between side effect and checkpoint write → re-run duplicates the side effect | Write `in_progress` before the side effect, `completed` after. On re-run, `in_progress` triggers a reconciliation check (did the side effect actually land?) |
+| Using Harness `executionId` as the checkpoint key | Every re-run gets a new key, so checkpoints are never found | Use the stable `pipeline_id` (service + branch + commit + pipeline name) |
+| No TTL on Redis keys | Stale checkpoints block legitimate new releases weeks later | Set a 24-hour TTL; refresh on every stage completion |
+| Ignoring the `in_progress` state | Re-run starts from stage 0 even though stage 3 is mid-flight | The convergence checker must distinguish `completed`, `in_progress`, and `pending` and act accordingly |
+
+### The "in_progress" reconciliation problem
+
+This is the hardest edge case, and the one that'll keep you up at night if you don't handle it properly. Stage 3 starts, sends a `POST /api/rotate-secret` to a secrets manager, then the pod gets killed before it writes `completed`. On re-run, the convergence checker sees `in_progress`. What now?
+
+You can't blindly re-execute the stage (the secret may already be rotated, and now you've got a version mismatch). You can't blindly skip it (the rotation may not have happened, and now you're running with a stale secret). You must **reconcile**:
+
+```bash
+# Reconciliation: check whether the side effect actually landed
+CURRENT_SECRET_VERSION=$(curl -s -H "Authorization: Bearer $TOKEN" \
+  "$SECRETS_API/secrets/api-gateway/versions" | jq '.latest.version')
+EXPECTED_VERSION="v${COMMIT_SHA_SHORT}"
+
+if [ "$CURRENT_SECRET_VERSION" = "$EXPECTED_VERSION" ]; then
+  echo "Reconciled: secret already rotated. Marking completed."
+  redis-cli HSET "harness:ckpt:${PID}" "stage_3_rotate" "completed|ts=$(date +%s)|reconciled=true"
+else
+  echo "Reconciled: rotation did NOT land. Re-executing stage."
+  # re-run the rotation
+fi
+```
+
+This pattern—**check-then-act with reconciliation for `in_progress` states**—is the core of idempotent design. Every external side effect must have a *read* path that lets you verify whether the *write* path succeeded. No exceptions. If your API doesn't expose a read path, that's an architecture problem you need to fix before you ship the pipeline.
+
+## How This Fits the Broader Harness
+
+Idempotency is not a standalone concern you bolt on at the end. It's the **foundation layer** that everything else in this series depends on:
+
+- **Concurrency locks** ([detailed in the concurrency locks post](/posts/2026-11-20-harness-concurrency-locks-200-deploys-zero-collisions/)) prevent two runs from executing the *same stage* simultaneously. Idempotency ensures that even if the lock is bypassed (lease expiry, network partition), the *result* is the same.
+- **Retry budgets and circuit breakers** ([covered in the retry budgets post](/posts/2026-11-20-harness-retry-budgets-circuit-breakers-in-cicd/)) decide *whether* to retry a failed stage. Idempotency guarantees that the retry is *safe*.
+- **Policy-as-code guardrails** ([OPA/Sentinel enforcement](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/)) can gate on convergence state: "block promotion to production unless `converged` is set for the current commit."
+- **Pipeline observability** ([the glass-box telemetry post](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/)) should emit a `pipeline.converged` event and a `pipeline.checkpoint_skip` counter so you can measure how often re-runs are actually no-ops versus how often they do real work.
+- **Composable templates** ([the three-layer template architecture](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/)) should bake the convergence-check stage and the checkpoint-write post-hook into the *base* template, so every service inherits idempotency for free.
+- **Cost engineering** ([per-stage cost budgets](/posts/2026-11-20-harness-pipeline-cost-engineering-every-second-budgeted/)) benefits directly: a converged re-run costs $0 in compute because every stage is skipped.
+
+```{dot}
+digraph harness_layers {
+  rankdir=TB;
+  node [shape=box, style="rounded,filled", fillcolor="#e8f0fe", fontname="Helvetica"];
+
+  idem [label="Idempotency\n(checkpoints + convergence)", fillcolor="#d2e3fc"];
+  locks [label="Concurrency Locks\n(leases + mutexes)", fillcolor="#e8f0fe"];
+  retry [label="Retry Budgets\n+ Circuit Breakers", fillcolor="#e8f0fe"];
+  policy [label="Policy-as-Code\n(OPA / Sentinel)", fillcolor="#e8f0fe"];
+  obs   [label="Observability\n(telemetry + metrics)", fillcolor="#e8f0fe"];
+  tmpl  [label="Composable\nTemplates", fillcolor="#e8f0fe"];
+  cost  [label="Cost Engineering\n(budget gates)", fillcolor="#e8f0fe"];
+
+  idem -> locks  [label="safe retries"];
+  idem -> retry  [label="reconciliation"];
+  idem -> policy [label="converged gate"];
+  idem -> obs    [label="skip counters"];
+  tmpl  -> idem  [label="base template\nincludes checker"];
+  locks -> cost  [label="queue wait time"];
+  retry -> cost  [label="retry spend"];
+}
+```
+
+## Testing Idempotency: The Double-Fire Test
+
+You cannot ship an idempotent pipeline without proving it. I don't care how confident you feel. The test is simple and brutal:
+
+1. Fire the pipeline for commit `X`. Let it complete. Record the full infrastructure state (Kubernetes resource list, database schema, DNS records, secrets manager entries).
+2. Fire the pipeline *again* for commit `X`. Let it complete.
+3. Diff the two states. They must be **byte-identical**.
+4. Fire the pipeline for commit `X` while a third fire is in progress at stage 4. The second and third fires must converge to the same state as the first.
+
+Automate this in a Harness pipeline of its own:
+
+```yaml
+pipeline:
+  name: idempotency-test
+  stages:
+    - name: fire-and-capture
+      steps:
+        - type: Script
+          spec:
+            commands:
+              - harness trigger --pipeline production --wait --commit $SHA
+              - kubectl get all -A -o yaml > /tmp/state_run1.yaml
+              - psql $DB_URL -c "\dt+" > /tmp/schema_run1.txt
+              - curl -s $DNS_API/records > /tmp/dns_run1.json
+
+    - name: re-fire-and-capture
+      steps:
+        - type: Script
+          spec:
+            commands:
+              - harness trigger --pipeline production --wait --commit $SHA
+              - kubectl get all -A -o yaml > /tmp/state_run2.yaml
+              - psql $DB_URL -c "\dt+" > /tmp/schema_run2.txt
+              - curl -s $DNS_API/records > /tmp/dns_run2.json
+
+    - name: diff
+      steps:
+        - type: Script
+          spec:
+            commands:
+              - |
+                DIFF_K8S=$(diff /tmp/state_run1.yaml /tmp/state_run2.yaml)
+                DIFF_DB=$(diff /tmp/schema_run1.txt /tmp/schema_run2.txt)
+                DIFF_DNS=$(diff /tmp/dns_run1.json /tmp/dns_run2.json)
+                if [ -n "$DIFF_K8S" ] || [ -n "$DIFF_DB" ] || [ -n "$DIFF_DNS" ]; then
+                  echo "❌ IDEMPOTENCY VIOLATION"
+                  echo "$DIFF_K8S"
+                  echo "$DIFF_DB"
+                  echo "$DIFF_DNS"
+                  exit 1
+                fi
+                echo "✅ Pipeline is idempotent. Double-fire produced identical state."
+```
+
+Run this in CI on every pipeline-template change. If it fails, you've found a non-idempotent stage. Fix it before it reaches production. And if it passes? Good. Now sleep a little better.
+
+## Summary and Actionable Takeaways
+
+| Principle | What to do | Where it lives |
+|-----------|-----------|----------------|
+| **Converge, don't append** | Use `apply`/`upsert`/`ON CONFLICT` everywhere; never blind `create`/`append` | Every stage script |
+| **Stable run identity** | Key checkpoints on `(service, branch, commit, pipeline)`, not on `executionId` | Convergence checker, Redis keys |
+| **Checkpoint before and after** | Write `in_progress` before a side effect, `completed` after; reconcile `in_progress` on re-entry | Stage post-hooks |
+| **Reconcile, don't assume** | For every external side effect, have a read path to verify the write landed | Stage scripts, reconciliation helpers |
+| **Guard the three vectors** | Webhook dedup, manual re-run resume, scheduler lease | Convergence checker + webhook handler + lease TTL |
+| **Test the double-fire** | Fire the pipeline twice, diff the infrastructure state, fail CI on mismatch | `idempotency-test` pipeline in CI |
+| **Bake it into the template** | The convergence-check stage and checkpoint hooks belong in the base pipeline template, not in each service | Composable template layer |
+| **TTL everything** | Redis keys expire after 24 h so stale checkpoints never block a new release | `EXPIRE` on every `HSET` |
+
+Idempotency is not a feature you add at the end. It's the **design constraint** that every stage, every external call, and every checkpoint must satisfy from the first line of YAML. Get it right and "re-run" becomes a non-event: the pipeline looks at the current state, sees it already matches the target, and exits in 200 milliseconds with zero side effects. Get it wrong and every webhook retry, every impatient developer, every scheduler overlap is a latent incident waiting for a Tuesday afternoon.
+
+The 30-line checker in this post is the minimum viable implementation. The reconciliation logic, the template wiring, and the double-fire test are the steps that turn "mostly idempotent" into *guaranteed* idempotent. Start with the checker. Add the checkpoints. Wire the template. Run the diff test. Then—and only then—trust the pipeline to be safe to re-run.

@@ -1,0 +1,630 @@
+---
+title: "Harness: Crafting Zero-Downtime Pipelines from First Commit"
+description: "Build a production-grade Harness CI/CD pipeline with canary deployments, auto-rollback, and self-healing — from an empty repo to zero-downtime releases."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [DevOps, CI/CD, Software Engineering]
+tags: [Harness, canary deployment, zero-downtime, Kubernetes, auto-rollback, pipeline-as-code]
+keywords: [Harness CI/CD pipeline, zero-downtime deployment, canary deployment strategy, auto-rollback Kubernetes, pipeline as code YAML, CI/CD best practices, self-healing deployment, traffic shifting canary, SRE deployment pipeline, Harness pipeline YAML]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+The gap between a `git push` that triggers a green build and a production pipeline that actually survives a bad release at 2 a.m. is not a matter of adding one more tool. It's architecture — how stages compose, how traffic shifts incrementally, how the system catches and reverses its own mistakes. That's the whole ballgame.
+
+This post walks you through building that architecture in **Harness** starting from an empty repo. No pre-existing config, no assumed familiarity. By the final section you'll have a repeatable pipeline capable of canary rollouts, automatic rollback, and self-healing behavior under load.
+
+Along the way I'll cover the YAML structure that underpins every Harness pipeline, the multi-stage orchestration model, and the deployment patterns that keep services available during releases. I'll also flag the mistakes that cost teams weeks of debugging (trust me, you don't want to make these), and show where a "harness" — in the broader sense of an autonomous agent that drives the full SDLC — slots into each phase.
+
+## Prerequisites and High-Level Architecture
+
+Before you touch a single line of YAML, settle on the topology you're building toward. The pipeline we're constructing has five logical stages:
+
+1. **Source** – pull code from Git (GitHub, GitLab, or Bitbucket).
+2. **Build** – compile artefacts, run unit tests, push to a container registry.
+3. **Verify** – integration tests, SAST/DAST scans, approval gates.
+4. **Deploy (Canary)** – shift 5 % → 25 % → 50 % → 100 % of traffic.
+5. **Post-Deploy** – smoke tests, observability checks, auto-rollback trigger.
+
+```{mermaid}
+flowchart LR
+  S[Source] --> B[Build]
+  B --> V[Verify]
+  V --> C[Canary Deploy]
+  C --> P[Post-Deploy / Rollback]
+  P -->|failure| B
+```
+
+Harness models each of these as a **Stage**. Each stage contains one or more **Steps**, and the collection of stages forms a **Pipeline**. The whole thing is expressed as YAML (or you build it in the Harness UI and export as YAML). We're going to write the YAML by hand so the structure is explicit, then map it back to the UI concepts.
+
+> **Why YAML-first?** In a self-healing agent harness the pipeline definition *is* the spec. If the agent regenerates or patches a stage, it needs a deterministic, diffable representation. UI-only config is opaque to automation — and that's a problem the moment you want a machine to fix things.
+
+## Step 1 — From Empty Repository to Connected Project
+
+Create a bare repo (any language works; the examples below use a Go service, but the structure is language-agnostic):
+
+```bash
+mkdir my-service && cd my-service
+git init
+echo 'package main' > main.go
+git add . && git commit -m "initial commit"
+git remote add origin https://github.com/org/my-service.git
+git push -u origin main
+```
+
+Then in the Harness portal:
+
+1. **Create a Project** → name it `my-service-prod`, assign a CI/CD license.
+2. **Add a Source Connection** → Settings → Connections → New → Git → GitHub App (or PAT).
+3. **Create a Pipeline** → Pipelines → New Pipeline → select *CI/CD Pipeline* (the combined type that lets you chain build and deploy stages in one run).
+
+At this point you have an empty pipeline shell sitting there, waiting for meat. The next sections fill it in.
+
+## Step 2 — Anatomy of a Harness Pipeline YAML
+
+A minimal Harness CI/CD pipeline YAML looks something like this:
+
+```yaml
+version: 1
+name: my-service-zero-downtime
+identifier: my_service_zero_downtime
+description: "Production-grade pipeline with canary and auto-rollback"
+
+stages:
+  - stage:
+      identifier: build
+      name: Build
+      type: Ci
+      spec:
+        platform:
+          name: go-1.22
+          spec:
+            os: linux
+            arch: amd64
+        steps:
+          - step:
+              identifier: checkout
+              name: Checkout
+              type: Checkout
+              spec:
+                gitProvider:
+                  identifier: github_connection
+                  connector: github_app
+                  repo: my-service
+                  branch: main
+          - step:
+              identifier: build_bin
+              name: Build Binary
+              type: Script
+              spec:
+                shell: Bash
+                commands:
+                  - go build -o dist/my-service .
+          - step:
+              identifier: unit_test
+              name: Unit Tests
+              type: Script
+              spec:
+                shell: Bash
+                commands:
+                  - go test ./... -coverprofile=coverage.out
+                  - bash <(curl -s https://codecov.io/bash)
+```
+
+A few structural rules to keep in mind:
+
+| Element | Rule |
+|---|---|
+| `stages` | Ordered list; execution is sequential unless you add parallel branches. |
+| `spec.platform` | Pins the build environment; prevents "works on my machine." |
+| `spec.steps` | Ordered list within a stage; a failing step aborts the stage. |
+| `identifier` | Must be unique within the pipeline; used in expressions and webhooks. |
+
+Here's a common first mistake: using the **same identifier** in two stages. Harness resolves identifiers pipeline-wide, so `checkout` in Build and `checkout` in Deploy will collide. You'll get a confusing error, lose an hour, and then realize you should have prefixed identifiers with the stage name (`build_checkout`, `deploy_rollback`). Learn it once, save yourself the pain.
+
+## Step 3 — Multi-Stage Orchestration with Conditional Flow
+
+Once Build succeeds, the pipeline moves to **Verify**. This is where you inject security scans and human approval gates — and it's critical when the harness is part of an autonomous agent loop that must not deploy unreviewed code to production. (You really don't want an agent pushing straight to prod without a human saying "yeah, that looks fine.")
+
+```yaml
+  - stage:
+      identifier: verify
+      name: Verify
+      type: Cd
+      spec:
+        strategy:
+          type: Rolling
+          rollingConfig:
+            deployType: Rolling
+            replicas: 1
+            podUpdateStrategy:
+              type: RollingUpdate
+              rollingUpdate:
+                maxSurge: 1
+                maxUnavailable: 0
+        steps:
+          - step:
+              identifier: verify_sast
+              name: SAST Scan
+              type: Script
+              spec:
+                shell: Bash
+                commands:
+                  - snyk code test --severity-threshold=medium
+          - step:
+              identifier: verify_approval
+              name: Approval Gate
+              type: HarnessApproval
+              spec:
+                approvers:
+                  - email: sre-oncall@company.com
+                timeout:
+                  unit: Hrs
+                  value: 4
+                description: "SRE sign-off for production deploy"
+```
+
+Notice the `maxUnavailable: 0` setting? That's your first zero-downtime guarantee: Kubernetes will not terminate a pod before a replacement is ready. It's the baseline. The canary strategy in the next section layers on top of it.
+
+### Parallel Verification Branches
+
+If your SAST scan and integration test suite are independent (and they usually are), run them in parallel to cut wall-clock time. Harness supports this with a `parallel` step group:
+
+```yaml
+          - step:
+              identifier: verify_parallel
+              name: Parallel Checks
+              type: Parallel
+              spec:
+                steps:
+                  - step:
+                      identifier: verify_sast
+                      name: SAST
+                      type: Script
+                      spec:
+                        shell: Bash
+                        commands:
+                          - snyk code test
+                  - step:
+                      identifier: verify_it
+                      name: Integration Tests
+                      type: Script
+                      spec:
+                        shell: Bash
+                        commands:
+                          - go test -tags=integration ./...
+```
+
+```{mermaid}
+flowchart TD
+  V[Verify Stage] --> P{Parallel}
+  P --> S[SAST Scan]
+  P --> I[Integration Tests]
+  S --> AG[Approval Gate]
+  I --> AG
+  AG --> CD[Canary Deploy]
+```
+
+## Step 4 — Canary Deployment with Traffic Shifting
+
+This is the stage that differentiates a "deploy" from a **zero-downtime release**. Instead of a big-bang `kubectl apply` and praying, you shift traffic in weighted increments and watch health metrics at each step.
+
+Harness supports canary via the **Canary deployment strategy** in a CD stage:
+
+```yaml
+  - stage:
+      identifier: deploy_canary
+      name: Canary Deploy
+      type: Cd
+      spec:
+        strategy:
+          type: Canary
+          canaryConfig:
+            canaryReplicas: 1
+            finalReplicas: 4
+            canaryTraffic:
+              - percentage: 5
+                duration:
+                  unit: Min
+                  value: 3
+              - percentage: 25
+                duration:
+                  unit: Min
+                  value: 5
+              - percentage: 50
+                duration:
+                  unit: Min
+                  value: 5
+              - percentage: 100
+                duration:
+                  unit: Min
+                  value: 2
+            canaryHealthChecks:
+              - type: Script
+                spec:
+                  shell: Bash
+                  commands:
+                    - curl -sf http://canary-pod:8080/healthz
+                    - curl -sf http://canary-pod:8080/metrics | grep -q 'http_5xx_total{code="5"} 0'
+        steps:
+          - step:
+              identifier: deploy_apply
+              name: Apply Manifest
+              type: K8sRolling
+              spec:
+                connector: k8s_cluster_prod
+                deployType: Rolling
+                spec:
+                  manifests:
+                    - name: my-service
+                      identifier: my_service
+                      type: K8sManifest
+                      spec:
+                        manifest: |
+                          apiVersion: apps/v1
+                          kind: Deployment
+                          metadata:
+                            name: my-service
+                            namespace: prod
+                          spec:
+                            replicas: 4
+                            selector:
+                              matchLabels:
+                                app: my-service
+                            template:
+                              metadata:
+                                labels:
+                                  app: my-service
+                              spec:
+                                containers:
+                                  - name: my-service
+                                    image: registry.company.com/my-service:{{build.build_sha}}
+                                    ports:
+                                      - containerPort: 8080
+                                    readinessProbe:
+                                      httpGet:
+                                        path: /healthz
+                                        port: 8080
+                                      initialDelaySeconds: 5
+                                      periodSeconds: 3
+```
+
+### How the traffic shift actually works
+
+Under the hood, Harness (or your service mesh / ingress controller) does the following at each canary step:
+
+1. **5 % step** – Scale up one canary pod. Route 5 % of ingress traffic to the canary `Service` or `VirtualService`. Run health checks.
+2. **25 % step** – If the canary pod passes checks, increase weight. The original pods continue serving the remaining 75 %.
+3. **50 % / 100 % steps** – Continue shifting. At 100 %, the old pods are scaled down.
+
+```{mermaid}
+flowchart LR
+  subgraph "5% canary"
+    C1[Canary Pod]
+    P1[Prod Pods x4]
+  end
+  subgraph "25% canary"
+    C2[Canary Pod]
+    P2[Prod Pods x3]
+  end
+  subgraph "100% canary"
+    C3[Canary Pod x4]
+  end
+  C1 --> P1
+  P1 --> C2
+  C2 --> P2
+  P2 --> C3
+```
+
+The critical detail here: **`maxUnavailable: 0`** in the Deployment spec means Kubernetes never drops below the desired replica count. Combined with the canary weighting, you've got *two* layers of protection — the orchestrator won't kill a healthy pod, and the load balancer won't route traffic to an unhealthy one. Belt and suspenders, essentially.
+
+## Step 5 — Auto-Rollback and Self-Healing
+
+A canary that shifts to 25 % and then discovers a 5xx spike must revert without a human in the loop. You don't want to be the person waking up at 2 a.m. to click "yes, roll it back, please." Harness supports this via **rollback policies** attached to the deployment strategy:
+
+```yaml
+        rollback:
+          type: Manual
+          # Or for full automation:
+          # type: Automatic
+          # autoRollback:
+          #   healthCheck:
+          #     type: Script
+          #     spec:
+          #       shell: Bash
+          #       commands:
+          #         - |
+          #           ERR_RATE=$(curl -sf http://service:8080/metrics \
+          #             | grep 'http_5xx_total' | awk '{print $2}')
+          #           if (( $(echo "$ERR_RATE > 0.01" | bc -l) )); then
+          #             echo "Error rate exceeds 1% — triggering rollback"
+          #             exit 1
+          #           fi
+```
+
+For the fully autonomous variant (the "self-healing" mode), set `type: Automatic` and supply a health-check expression. When that expression returns non-zero, Harness:
+
+1. Reverts the `Deployment` to the previous `replicas` and `image`.
+2. Scales down the canary pods.
+3. Re-routes 100 % of traffic to the last-known-good version.
+4. Fires a webhook (Slack, PagerDuty, or a custom endpoint) with the pipeline run ID and the failing metric.
+
+### Self-healing loop in an agent harness
+
+When the pipeline is driven by an autonomous agent (the "harness" in the broader sense), the rollback event becomes a **feedback signal**. The agent can then:
+
+- Parse the failing metric and the associated commit SHA.
+- Open a draft PR with a proposed fix (or at minimum a diagnostic annotation).
+- Re-run the pipeline with the fix.
+- If the fix passes, auto-merge after the approval gate.
+
+```{mermaid}
+sequenceDiagram
+    participant Agent as Agent Harness
+    participant Pipeline as Harness Pipeline
+    participant K8s as Kubernetes
+    participant LB as Load Balancer
+
+    Agent->>Pipeline: trigger build+deploy
+    Pipeline->>K8s: apply canary (5%)
+    K8s->>LB: weight canary 5%
+    LB-->>K8s: 5xx spike detected
+    K8s->>LB: revert to 100% old
+    K8s-->>Pipeline: rollback signal
+    Pipeline-->>Agent: failure event (SHA, metric)
+    Agent->>Agent: diagnose + patch
+    Agent->>Pipeline: re-trigger with fix
+```
+
+## Step 6 — Security Gates and Secret Management
+
+In a production pipeline, secrets must never appear in the YAML. Full stop. Harness uses **Secret References** that resolve at runtime:
+
+```yaml
+          - step:
+              identifier: build_push
+              name: Push to Registry
+              type: Script
+              spec:
+                shell: Bash
+                commands:
+                  - echo ${{secrets.registry_password}} | docker login registry.company.com -u ${{secrets.registry_user}} --password-stdin
+                  - docker tag local/my-service:latest registry.company.com/my-service:{{build.build_sha}}
+                  - docker push registry.company.com/my-service:{{build.build_sha}}
+```
+
+A few best practices that separate "we have a pipeline" from "our pipeline won't get us paged in six months":
+
+- **Scope secrets per project**, not globally. A `my-service-prod` project should not be able to read `other-service-staging` credentials.
+- **Rotate on a schedule** (90 days is a common SRE benchmark; NIST SP 800-57 suggests 1 year maximum for symmetric keys).
+- **Audit log every secret read.** Harness records secret resolution in the pipeline run log; enable the audit trail and export to your SIEM.
+- **Pin image digests** in production. `image: registry.company.com/my-service@sha256:abc123…` prevents a mutable tag from being silently re-pushed.
+
+## Step 7 — Observability and Post-Deploy Verification
+
+The pipeline is not "done" when the last pod is ready. I know it feels that way, but you're not done. Add a post-deploy stage that:
+
+- Runs a **smoke test suite** against the live endpoint.
+- Checks **latency percentiles** (p50, p95, p99) against SLO baselines.
+- Validates **log patterns** for unexpected error classes.
+
+```yaml
+  - stage:
+      identifier: post_deploy
+      name: Post-Deploy Verification
+      type: Cd
+      spec:
+        steps:
+          - step:
+              identifier: post_smoke
+              name: Smoke Tests
+              type: Script
+              spec:
+                shell: Bash
+                commands:
+                  - curl -sf http://prod.my-service/healthz | jq -e '.status == "ok"'
+                  - curl -sf http://prod.my-service/api/v1/ping | jq -e '.code == 200'
+          - step:
+              identifier: post_slo
+              name: SLO Check
+              type: Script
+              spec:
+                shell: Bash
+                commands:
+                  - |
+                    P99=$(curl -sf http://prod.my-service/metrics \
+                      | grep 'http_request_duration_seconds{quantile="0.99"}' \
+                      | awk '{print $2}')
+                    if (( $(echo "$P99 > 0.5" | bc -l) )); then
+                      echo "p99 latency ${P99}s exceeds 500ms SLO"
+                      exit 1
+                    fi
+```
+
+## Common Mistakes and How to Avoid Them
+
+| # | Mistake | Symptom | Fix |
+|---|---------|---------|-----|
+| 1 | Reusing step identifiers across stages | Pipeline fails with "duplicate identifier" | Prefix with stage name |
+| 2 | `maxUnavailable: 1` in production Deployment | Brief traffic drop during rolling update | Set to `0`; rely on `maxSurge` for headroom |
+| 3 | No health-check at intermediate canary steps | Bad release reaches 100 % before detection | Add `canaryHealthChecks` at every percentage tier |
+| 4 | Secrets in plain-text YAML | Credential leak in Git history | Use `{{secrets.*}}` references; rotate immediately |
+| 5 | Mutable image tags in prod | Silent regression from re-pushed tag | Pin `@sha256:` digests |
+| 6 | Approval gate after deploy (not before) | Unreviewed code reaches prod | Place `HarnessApproval` step *before* the deploy stage |
+| 7 | No rollback webhook | On-call is paged 20 min late | Wire the automatic rollback to PagerDuty / Slack via Harness webhook |
+| 8 | Parallel stages sharing a mutable artifact | Race condition on build output | Give each parallel branch its own output path |
+
+## Extending to a Full SDLC Agent Harness
+
+The pipeline above is the **CD** half. In the broader "autonomous agent harness" we're building across this series, each SDLC phase maps to a pipeline stage or a set of steps:
+
+- **Spec / Checklist** – A pre-build step that validates the PR against a JSON Schema (API contract, feature-flag presence, test coverage threshold). Failure blocks the pipeline before a single `go build` runs.
+- **UI Constraints** – A build step that runs `playwright test --project=chromium` against a staging URL and compares screenshots to a golden baseline (pixel-diff < 0.1 %).
+- **Security** – SAST (Snyk, Semgrep), DAST (OWASP ZAP), and dependency audit (Trivy) as parallel verify steps.
+- **Deployment** – The canary + rollback pattern shown above.
+- **Observation / Healing** – Post-deploy SLO checks feeding back into the agent's decision loop.
+
+```{dot}
+digraph sdlc_harness {
+  rankdir=LR;
+  node [shape=box, style=rounded];
+
+  spec [label="Spec\nChecklist"];
+  build [label="Build\n+ Unit Tests"];
+  verify [label="Verify\nSAST / DAST / Approval"];
+  deploy [label="Canary\nDeploy"];
+  post [label="Post-Deploy\nSLO / Smoke"];
+  agent [label="Agent\nDiagnose + Patch", shape=ellipse, style=filled, fillcolor=lightyellow];
+
+  spec -> build;
+  build -> verify;
+  verify -> deploy;
+  deploy -> post;
+  post -> agent [label="failure", style=dashed];
+  agent -> build [label="re-trigger", style=dashed];
+  post -> spec [label="success → next sprint", style=dotted];
+}
+```
+
+The agent (the yellow node) is not a separate pipeline. It's an **external controller** that watches pipeline webhooks, interprets failure signals, and re-triggers with corrected inputs. That's what makes the harness *autonomous* rather than merely *automated*. There's a real difference, and it matters when the thing that needs fixing is the pipeline itself.
+
+## Performance Considerations at Scale
+
+When you've got 40+ microservices each with a 5-stage pipeline, wall-clock time and build-agent utilisation become the bottleneck. You can feel it in how long PRs sit in the queue.
+
+- **Build caching.** Harness CI supports S3-backed build caches. For Go, cache `GOCACHE` and `GOMODCACHE`. For Node, cache `node_modules` keyed by `package-lock.json` hash. Typical reduction: 60–80 % on repeat builds.
+- **Parallel stage splitting.** If your test suite takes 12 min monolithically, split it into `unit`, `integration`, `e2e` parallel branches. Wall-clock drops to the slowest branch (~5 min).
+- **Image pre-pulling.** Configure the Kubernetes node pool with a `DaemonSet` that pre-pulls your base images (`golang:1.22`, `node:20-alpine`) so pod startup doesn't include a 300 MB pull.
+- **Pipeline concurrency limits.** Set a project-level concurrency cap (e.g., max 5 simultaneous pipeline runs) to prevent a feature branch flood from exhausting build agents.
+
+```bash
+# Example: Go build cache mounted in Harness CI
+spec:
+  platform:
+    name: go-1.22
+    spec:
+      os: linux
+      arch: amd64
+  steps:
+    - step:
+        identifier: build_with_cache
+        name: Cached Build
+        type: Script
+        spec:
+          shell: Bash
+          commands:
+            - export GOCACHE=/tmp/.gocache
+            - export GOMODCACHE=/tmp/.gomodcache
+            - go build -o dist/my-service .
+  buildCache:
+    type: S3
+    path: /tmp/.gocache,/tmp/.gomodcache
+    bucket: harness-build-cache
+    key: my-service-{{build.build_sha}}
+```
+
+## Putting It All Together — The Complete Pipeline Skeleton
+
+Below is a condensed, single-file representation of the full pipeline. In practice you'd split this into a `pipeline.yaml` checked into your repo and reference it via a Harness **Pipeline as Code** import:
+
+```yaml
+version: 1
+name: my-service-zero-downtime
+identifier: my_service_zero_downtime
+description: "Canary deploy with auto-rollback and SLO enforcement"
+
+stages:
+  # ---- BUILD ----
+  - stage:
+      identifier: build
+      name: Build
+      type: Ci
+      spec:
+        platform:
+          name: go-1.22
+          spec: { os: linux, arch: amd64 }
+        steps:
+          - step: { identifier: build_checkout, name: Checkout, type: Checkout,
+                    spec: { gitProvider: { identifier: gh, repo: my-service, branch: main } } }
+          - step: { identifier: build_unit, name: Unit Tests, type: Script,
+                    spec: { shell: Bash, commands: ["go test ./... -coverprofile=cov.out"] } }
+          - step: { identifier: build_push, name: Push Image, type: Script,
+                    spec: { shell: Bash, commands: ["docker build -t registry.company.com/my-service:{{build.build_sha}} . && docker push registry.company.com/my-service:{{build.build_sha}}"] } }
+
+  # ---- VERIFY ----
+  - stage:
+      identifier: verify
+      name: Verify
+      type: Cd
+      spec:
+        steps:
+          - step: { identifier: verify_sast, name: SAST, type: Script,
+                    spec: { shell: Bash, commands: ["snyk code test --severity-threshold=medium"] } }
+          - step: { identifier: verify_approval, name: SRE Approval, type: HarnessApproval,
+                    spec: { approvers: [{ email: sre@company.com }], timeout: { unit: Hrs, value: 4 } } }
+
+  # ---- CANARY DEPLOY ----
+  - stage:
+      identifier: deploy_canary
+      name: Canary Deploy
+      type: Cd
+      spec:
+        strategy:
+          type: Canary
+          canaryConfig:
+            canaryReplicas: 1
+            finalReplicas: 4
+            canaryTraffic:
+              - { percentage: 5,  duration: { unit: Min, value: 3 } }
+              - { percentage: 25, duration: { unit: Min, value: 5 } }
+              - { percentage: 50, duration: { unit: Min, value: 5 } }
+              - { percentage: 100, duration: { unit: Min, value: 2 } }
+            canaryHealthChecks:
+              - type: Script
+                spec: { shell: Bash, commands: ["curl -sf http://canary:8080/healthz"] }
+        rollback:
+          type: Automatic
+          autoRollback:
+            healthCheck:
+              type: Script
+              spec:
+                shell: Bash
+                commands:
+                  - |
+                    ERR=$(curl -sf http://svc:8080/metrics | grep 5xx | awk '{print $2}')
+                    [ "$(echo "$ERR > 0.01" | bc)" -eq 1 ] && exit 1
+        steps:
+          - step: { identifier: deploy_apply, name: Apply, type: K8sRolling,
+                    spec: { connector: k8s_prod, deployType: Rolling } }
+
+  # ---- POST-DEPLOY ----
+  - stage:
+      identifier: post_deploy
+      name: Post-Deploy
+      type: Cd
+      spec:
+        steps:
+          - step: { identifier: post_smoke, name: Smoke, type: Script,
+                    spec: { shell: Bash, commands: ["curl -sf http://prod/healthz | jq -e '.status==\"ok\"'"] } }
+          - step: { identifier: post_slo, name: SLO, type: Script,
+                    spec: { shell: Bash, commands: ["curl -sf http://prod/metrics | grep p99"] } }
+```
+
+## Actionable Takeaways
+
+| Action | Why it matters | Effort |
+|--------|---------------|--------|
+| Set `maxUnavailable: 0` on every prod Deployment | Guarantees at least one healthy pod at all times | 1 line |
+| Add `canaryHealthChecks` at **every** traffic tier | Catches regressions at 5 % instead of 100 % | ~10 lines |
+| Use `type: Automatic` rollback with a metric threshold | Removes humans from the critical path during incidents | 5 lines |
+| Pin images by SHA digest | Prevents silent re-push attacks | 1 line |
+| Scope secrets per project + enable audit log | Limits blast radius of a leaked credential | Portal config |
+| Parallelise independent verify steps | Cuts pipeline wall-clock by 40–60 % | YAML restructure |
+| Wire rollback webhook to PagerDuty / Slack | On-call paged in < 30 s instead of minutes | 5 lines |
+| Store pipeline YAML in the repo (Pipeline as Code) | Makes the pipeline diffable, reviewable, agent-patchable | Repo + import |
+
+The pipeline you build in the first hour of a project tells you a lot about how you'll handle the 3 a.m. incident in month six. The YAML structure, the canary weighting, the rollback threshold — these aren't decoration. They're the contract between your code and your users' uptime. Get them right from the first commit, and the rest of the SDLC — security gates, approval flows, self-healing loops — becomes a natural extension rather than a panicked retrofit at 2 a.m.
+
+*In the next post in this series we'll layer the spec-checklist step and UI-constraint validation into the build stage, showing how the agent harness enforces product requirements before a single binary is compiled.*

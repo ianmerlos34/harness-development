@@ -1,0 +1,596 @@
+---
+title: "Harness: Pipeline Observability — Black Box to Glass Box"
+description: "Turn opaque CI/CD pipelines into queryable glass boxes. Structured telemetry, per-stage metrics, and a 20-line shell function for Harness observability."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [DevOps, CI/CD, Observability]
+tags: [harness, pipeline-observability, structured-logging, ci-cd-debugging, telemetry, policy-as-code]
+keywords: [pipeline observability, CI/CD debugging, Harness CI/CD, structured logging, pipeline telemetry, CI/CD failure diagnosis, OpenTelemetry pipeline tracing, build pipeline metrics, policy gate observability, glass box CI/CD]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+Your pipeline failed at 2:47 a.m. on a Sunday. The log says `exit code 1`. The build agent has already been recycled. You have no idea *which* step produced that exit code, *what* input it received, or whether the failure was in compilation, dependency resolution, or a flaky integration test. You open a ticket, paste the one-line error, and wait.
+
+Sound familiar?
+
+This is the **black-box CI/CD problem**: the pipeline is a monolithic, opaque execution unit that either passes or fails, and the only telemetry you get is a wall of unstructured stdout. In production you'd never accept that — you'd have OpenTelemetry traces, Prometheus metrics, structured logs, a queryable backend. But for the pipelines that *build and ship* your production software? We routinely accept the opposite. (And I've lost count of how many times I've said "well, can you just check the logs?" to a teammate who's been staring at those logs for forty-five minutes.)
+
+So here's the thing: you can build a **structured observability layer on top of Harness CI/CD pipelines** so every stage emits traceable, queryable telemetry. By the end of this post you'll have a reproducible debug workflow — a single correlation ID that lets you follow a build from source commit through compilation, testing, packaging, policy evaluation, and deployment, with timestamps, resource usage, and decision context at every node.
+
+We'll cover the architecture, the concrete implementation steps, a ready-to-use template, and the mistakes that turn "observability" into another dashboard nobody opens.
+
+---
+
+## Why "It Failed, Good Luck" Is a Design Smell
+
+Before we write a single line of configuration, let's name the failure modes we're actually fixing:
+
+| Symptom | Root cause | Cost |
+|---|---|---|
+| "Which step failed?" | No per-step status metadata | 5–15 min of log archaeology per incident |
+| "Why did the policy gate reject?" | OPA/Sentinel verdict logged as a single boolean | Engineers distrust the gate, start overriding it |
+| "Was it slow because of the build or the deploy?" | No per-stage duration metrics | Can't optimise; every pipeline "feels" the same |
+| "Can I reproduce the exact environment?" | No capture of tool versions, env vars, or image digests | Non-reproducible builds erode trust in CI |
+| "Is this the same failure as last Tuesday?" | No structured error taxonomy | Duplicate tickets, no trend analysis |
+
+None of these require a distributed tracing backend. I promise. They require **discipline in what each pipeline step emits and how it's indexed**. That's the shift from black box to glass box.
+
+> **Key insight:** Pipeline observability is not "add Grafana." It's *structured emission at the source* plus *a queryable store with a correlation key*. Everything else is plumbing.
+
+---
+
+## Architecture Overview
+
+The observability layer sits **inside** the pipeline, not outside it. Each Harness stage (Build, Test, Policy Gate, Deploy, Verify) gets instrumented to emit three artefacts:
+
+1. **Structured logs** (JSON, one object per event)
+2. **Metrics** (counters, histograms, gauges)
+3. **Trace spans** (parent/child relationships across steps)
+
+All three share a single `pipeline_run_id` that Harness assigns per execution, plus a `stage_id` and `step_id` that you tag yourself.
+
+```{mermaid}
+flowchart LR
+  subgraph Pipeline
+    A[Build] --> B[Test]
+    B --> C{Policy Gate}
+    C -->|pass| D[Deploy]
+    C -->|fail| E[Quarantine]
+    D --> F[Verify]
+  end
+
+  subgraph Telemetry Layer
+    A -->|emit| T[(Telemetry Store)]
+    B -->|emit| T
+    C -->|emit| T
+    D -->|emit| T
+    F -->|emit| T
+  end
+
+  T --> Q[Query / Debug UI]
+  T --> A2[Alerting Rules]
+  T --> A3[Trend Dashboards]
+```
+
+Now, the telemetry store can be *anything* queryable. An S3 bucket with Athena, a ClickHouse cluster, a simple Postgres table, or a dedicated observability platform (Grafana Loki + Mimir + Tempo, Datadog, Honeycomb) — all fine. The architecture below is store-agnostic; the emission contract is what actually matters.
+
+---
+
+## Step 1 — Define the Emission Contract
+
+Before touching Harness YAML, agree on the schema. Every event your pipeline emits should conform to a single JSON envelope:
+
+```json
+{
+  "schema_version": "1.0",
+  "pipeline_run_id": "prn-20250614-a3f9c2",
+  "stage": "build",
+  "step": "compile",
+  "status": "failure",
+  "timestamp": "2025-06-14T02:47:12.384Z",
+  "duration_ms": 148230,
+  "error": {
+    "code": "COMPILE_ERROR",
+    "message": "type mismatch at src/main.rs:142",
+    "exit_code": 1,
+    "stderr_tail": "error[E0308]: mismatched types..."
+  },
+  "context": {
+    "git_sha": "b4e7f2a",
+    "branch": "main",
+    "toolchain": "rustc 1.82.0",
+    "image_digest": "sha256:9f2c...",
+    "env_fingerprint": "sha256:7a1d..."
+  },
+  "resource_usage": {
+    "cpu_peak_percent": 312,
+    "mem_peak_mb": 4096,
+    "disk_write_mb": 128
+  }
+}
+```
+
+Why this shape? A few things matter here:
+
+- **`pipeline_run_id`** is your correlation key. One value joins every event for a single execution.
+- **`stage` / `step`** give you the hierarchical position without needing a full trace tree (more on that later).
+- **`error.code`** is a *taxonomy*, not free text. You maintain a controlled vocabulary (`COMPILE_ERROR`, `TEST_TIMEOUT`, `POLICY_VIOLATION`, `DEPLOY_ROLLBACK`, `IMAGE_PULL_FAIL`) so you can group, alert, and trend on it. This is the difference between "something broke" and "I can show you a six-month trend of `TEST_TIMEOUT` on the payments service."
+- **`context.env_fingerprint`** is a hash of the environment variables (redacted, obviously) so you can answer "was this a different env?" in one query instead of diffing two YAML files at 1 a.m.
+
+Write this schema as a JSON Schema or Protobuf file in your repo. Lint it in CI. Treat it like a public API because, well, it kind of is.
+
+---
+
+## Step 2 — Instrument Each Harness Stage
+
+Harness pipelines are defined in YAML (or the UI). The observability instrumentation lives in the **step scripts** and in a small set of **Harness pipeline variables** you inject at the top of every stage.
+
+### 2a — Inject the correlation context
+
+At the start of your pipeline (or in a shared "bootstrap" step), export the identifiers every downstream step will need:
+
+```yaml
+# harness-pipeline.yaml (excerpt)
+stages:
+  - name: Build
+    spec:
+      steps:
+        - type: bootstrap
+          name: init-observability
+          spec:
+            script: |
+              set -euo pipefail
+              # Harness injects these as env vars automatically:
+              #   HARNESS_PIPELINE_RUN_ID
+              #   HARNESS_STAGE_NAME
+              # You add:
+              export STEP_ID="$(date +%s)-$(hostname)"
+              export SCHEMA_VERSION="1.0"
+
+              # Emit a "pipeline.start" event
+              emit_event "pipeline" "start" "success" \
+                "git_sha=$GIT_SHA branch=$BRANCH"
+```
+
+The `emit_event` helper is a 20-line shell function (shown below) that formats the JSON envelope and ships it to your telemetry endpoint. That's it. No SDK. No agent. Just a function.
+
+```bash
+#!/usr/bin/env bash
+# emit_event.sh — drop into your shared scripts/ dir
+emit_event() {
+  local stage="$1" step="$2" status="$3" detail="${4:-}"
+  local payload
+
+  payload=$(jq -n \
+    --arg run_id "$HARNESS_PIPELINE_RUN_ID" \
+    --arg stage "$stage" \
+    --arg step "$step" \
+    --arg status "$status" \
+    --arg detail "$detail" \
+    --arg ts "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" \
+    '{
+      schema_version: "1.0",
+      pipeline_run_id: $run_id,
+      stage: $stage,
+      step: $step,
+      status: $status,
+      timestamp: $ts,
+      detail: $detail
+    }')
+
+  # Ship to your telemetry ingest endpoint (HTTP, Kafka, S3, etc.)
+  if [[ -n "${TELEMETRY_ENDPOINT:-}" ]]; then
+    curl -fsS -X POST "$TELEMETRY_ENDPOINT" \
+      -H 'Content-Type: application/json' \
+      -d "$payload" || echo "WARN: telemetry emit failed" >&2
+  else
+    # Fallback: log to stdout (captured by Harness logs)
+    echo "OBS_EVENT: $payload"
+  fi
+}
+```
+
+> **Tip:** If you don't have a dedicated ingest endpoint yet, the `OBS_EVENT:` prefix on stdout is enough to start. A lightweight scraper (or Harness's own log export to S3) can parse those lines later. You get value on day one without spinning up any new infrastructure.
+
+### 2b — Wrap every step with timing and status emission
+
+The pattern is the same for every step: emit `start`, do the work, emit `success` or `failure`. Boring? Yeah. That's the point.
+
+```yaml
+        - type: shell
+          name: compile
+          spec:
+            script: |
+              set -euo pipefail
+              local_start=$(date +%s%3N)
+              emit_event "build" "compile" "running"
+
+              if ! RUSTFLAGS="-D warnings" cargo build --release 2> /tmp/compile.err; then
+                local_end=$(date +%s%3N)
+                emit_event "build" "compile" "failure" \
+                  "exit_code=$? stderr_tail=$(tail -5 /tmp/compile.err)"
+                # Exit non-zero so Harness marks the stage red
+                exit 1
+              fi
+
+              local_end=$(date +%s%3N)
+              emit_event "build" "compile" "success" \
+                "duration_ms=$((local_end - local_start))"
+```
+
+Repeat for `test`, `package`, `policy-eval`, `deploy`, `verify`. The boilerplate is mechanical. You *could* DRY it with a `step_wrapper.sh` that takes the step name and a command, but honestly, explicitness in the pipeline YAML makes the audit trail self-documenting. When someone reads the YAML six months from now, they should see exactly what's being emitted and when.
+
+### 2c — Capture the policy-gate decision
+
+This is where observability actually pays off. A policy gate (OPA, Sentinel, or a custom script) that simply prints `DENIED` and exits 1 is a black box. Instead, emit the *full evaluation context*:
+
+```yaml
+        - type: shell
+          name: policy-gate
+          spec:
+            script: |
+              set -euo pipefail
+              emit_event "policy" "opa-eval" "running"
+
+              # Run the policy check
+              opa eval -f json \
+                -d policies/ \
+                "data.gates.deploy" \
+                -i input.json > /tmp/opa_result.json
+
+              exit_code=$?
+              verdict=$(jq -r '.result[0].expressions[0].value' /tmp/opa_result.json)
+
+              if [[ "$verdict" == "allow" ]]; then
+                emit_event "policy" "opa-eval" "success" "verdict=allow"
+              else
+                emit_event "policy" "opa-eval" "failure" \
+                  "verdict=deny reason=$(jq -r '.result[0].expressions[0].data' /tmp/opa_result.json)"
+                exit 1
+              fi
+```
+
+Now, when a deploy gets blocked, you query the telemetry store for `stage=policy AND status=failure` and you get the exact Rego rule that fired, the input that triggered it, and the timestamp. No more "the policy said no" mysteries where everyone just... shrugs.
+
+If you haven't built the policy layer yet, the companion post [Harness: Policy-as-Code Guardrails for Every Deploy](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/) walks through the OPA/Sentinel setup that this section assumes.
+
+---
+
+## Step 3 — Choose and Configure the Telemetry Store
+
+You have a spectrum of options. Pick the one that matches your team's size and what you're already running:
+
+| Option | Query language | Best for | Operational cost |
+|---|---|---|---|
+| S3 + Athena (or BigQuery) | SQL | Teams already on AWS/GCP; no new infra | Low |
+| Postgres (single node) | SQL | Small teams; < 10k events/day | Low |
+| ClickHouse | SQL (dialect) | Medium teams; high-cardinality metrics | Medium |
+| Grafana Loki + Mimir + Tempo | LogQL / PromQL | Teams already running Grafana stack | Medium–High |
+| Datadog / Honeycomb / New Relic | Vendor query | Enterprise; want managed dashboards | Low (but $$$) |
+
+For a team of 5 shipping 20 pipelines a day, **S3 + Athena** is the pragmatic default. You get:
+
+- Near-infinite retention (tier to Glacier after 90 days)
+- SQL queries with zero new infrastructure
+- Cost proportional to bytes scanned (typically <$5/month at this volume, which is basically free)
+
+The ingest path is a single `PUT` to a pre-signed S3 URL (or an SNS → Lambda → S3 pipeline if you want async). The `emit_event` function above already handles the `TELEMETRY_ENDPOINT` variable; point it at a CloudFront-signed URL or an API Gateway that writes to S3. Done.
+
+### Querying a failure in 10 seconds
+
+```sql
+-- "Show me every failed compile in the last 7 days, grouped by error code"
+SELECT
+  error->>'code'   AS error_code,
+  error->>'message' AS message,
+  context->>'git_sha' AS sha,
+  timestamp
+FROM pipeline_events
+WHERE stage = 'build'
+  AND step  = 'compile'
+  AND status = 'failure'
+  AND timestamp > now() - interval '7 days'
+ORDER BY timestamp DESC
+LIMIT 50;
+```
+
+```sql
+-- "How long does the test stage take by branch?"
+SELECT
+  context->>'branch' AS branch,
+  approx_percentile(duration_ms, 0.50) AS p50_ms,
+  approx_percentile(duration_ms, 0.95) AS p95_ms,
+  count(*) AS runs
+FROM pipeline_events
+WHERE stage = 'test' AND status = 'success'
+GROUP BY context->>'branch'
+ORDER BY p95_ms DESC;
+```
+
+This is the glass box. Every question that used to be "hey, can you check what happened on that run?" is now a query. You don't need to ping someone. You don't need to dig through 40,000 lines of stdout. You type a query.
+
+---
+
+## Step 4 — Add Metrics and Alerting
+
+Logs answer *what happened*. Metrics answer *is it getting worse?*
+
+From the same event stream, derive three metrics per stage:
+
+1. **`pipeline_stage_duration_seconds`** (histogram) — label: `stage`, `step`, `branch`
+2. **`pipeline_stage_failures_total`** (counter) — label: `stage`, `error_code`
+3. **`pipeline_run_success_ratio`** (gauge, rolling 1h) — label: `pipeline_name`
+
+If you're using Prometheus-compatible tooling, the ingest Lambda (or a small Go binary) can push these to a Pushgateway or a Mimir endpoint. If you're on S3+Athena, a nightly Athena-to-Grafana refresh is sufficient for most teams. Don't over-engineer this.
+
+### Alert rules that actually reduce MTTR
+
+```yaml
+# alerts/pipeline.yaml
+groups:
+  - name: pipeline-observability
+    rules:
+      - alert: CompileFailureSpike
+        expr: |
+          rate(pipeline_stage_failures_total{stage="build", step="compile"}[1h])
+            > 0.15
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Compile failures spiking (>15%/hr)"
+          runbook: "Check recent dependency bumps: {{ $labels.branch }}"
+
+      - alert: TestStageP95Regression
+        expr: |
+          histogram_quantile(0.95,
+            sum(rate(pipeline_stage_duration_seconds_bucket{stage="test"}[1h])) by (le)
+          ) > 120
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: "Test stage p95 > 120s for 30 min — possible flake or infra issue"
+```
+
+That second alert is the kind you *never* have without per-stage duration metrics. Without it, "tests are slow" is a hunch you mention in standup and nobody acts on. With it, it's a page. And people act on pages.
+
+---
+
+## Step 5 — Distributed Tracing Across Pipeline Steps
+
+For most teams, the `stage` + `step` + `pipeline_run_id` triad is sufficient. You can reconstruct the full execution path by querying:
+
+```sql
+SELECT stage, step, status, timestamp, duration_ms
+FROM pipeline_events
+WHERE pipeline_run_id = 'prn-20250614-a3f9c2'
+ORDER BY timestamp ASC;
+```
+
+This gives you a linear trace. Good enough for 90% of pipelines. If yours has **parallel stages** (say, unit tests and integration tests running concurrently), add a `parent_step` field to the event schema:
+
+```json
+{
+  "stage": "test",
+  "step": "integration",
+  "parent_step": "test.fanout",
+  "status": "success"
+}
+```
+
+Now your query can render a tree. For teams that want full OpenTelemetry-compatible spans (so they can drop pipeline traces into the same Jaeger/Tempo instance as service traces), the mapping is straightforward:
+
+| Pipeline concept | OTel span |
+|---|---|
+| Pipeline run | Root span |
+| Stage | Child span |
+| Step | Grandchild span |
+| Policy gate decision | Span event (not a child) |
+
+The `emit_event` function can optionally set `TRACEPARENT` and `TRACESTATE` headers when calling a collector, giving you cross-system correlation (pipeline trace → deploy trace → first-request trace in production). This is the "glass box" taken to its logical end: one ID from commit to first 200 response.
+
+```{mermaid}
+sequenceDiagram
+    participant Dev as Developer
+    participant H as Harness Pipeline
+    participant TL as Telemetry Store
+    participant Grafana as Grafana / Debug UI
+    participant Prod as Production Service
+
+    Dev->>H: Push commit (triggers pipeline)
+    H->>H: Build stage (emit span)
+    H->>H: Test stage (emit span)
+    H->>H: Policy gate (emit span event)
+    H->>H: Deploy stage (emit span)
+    H->>Prod: Canary rollout
+    Prod->>Prod: First request (OTel span)
+
+    H->>TL: Flush pipeline_run_id + spans
+    Prod->>TL: Flush service traces
+
+    Dev->>Grafana: "Why did run prn-abc fail?"
+    Grafana->>TL: Query by pipeline_run_id
+    TL-->>Grafana: Full trace (build → test → gate → deploy)
+    Grafana-->>Dev: Annotated timeline + error context
+```
+
+You don't need this on day one. I'd actually push back on anyone who tries to build it on day one. But the schema you define in Step 1 is forward-compatible with it, so you're not painting yourself into a corner.
+
+---
+
+## Common Mistakes (and How to Avoid Them)
+
+Having built and torn down several of these layers across teams, these are the patterns that keep recurring:
+
+### 1. Emitting free-text logs and calling it observability
+
+`echo "build failed because the thing was wrong"` is not a structured event. It can't be grouped, alerted on, or trended. Period. **Rule: every event has a `status` enum and an `error.code` from a controlled vocabulary.** Free text goes in `error.message` and is for humans, not for queries.
+
+### 2. Scoping observability to "just the failed runs"
+
+I get the temptation — you're debugging a failure, why bother recording the successful ones? But emitting events only on failure means you can't compute success rates, p95 durations, or capacity trends. **Emit on every transition: start, success, failure, skip.** And the volume is genuinely trivial. A 6-step pipeline emits ~12 events per run. 100 runs a day is 1,200 events — a few megabytes of JSON. Your S3 bill won't notice.
+
+### 3. Treating the pipeline as a single unit
+
+If your "observability" is "the pipeline passed or it didn't," you've added a boolean to a boolean. The value is in the **per-stage, per-step granularity**. A deploy that takes 4 minutes vs 40 minutes is a completely different problem from a build that fails, and your telemetry should let you tell them apart without reading a single log line.
+
+### 4. Forgetting the environment fingerprint
+
+"Works on my branch, fails on main" is almost always an environment or dependency difference. If you don't capture `image_digest`, `toolchain` version, and a hash of the relevant env vars, you'll spend hours diffing two environments by hand. The `context` block in the schema exists for exactly this. Don't skip it.
+
+### 5. Building the dashboard before the data is structured
+
+Teams often spin up a Grafana dashboard, see empty panels, and conclude "observability doesn't work." The problem is upstream: the events aren't structured, so the panels can't group or filter. **Sequence: schema → emission → store → query → dashboard.** Skip a step and the later ones are theatre. (I've watched this happen in three different companies now.)
+
+### 6. Ignoring the "who" and "why"
+
+Every event should carry `triggered_by` (CI, user, schedule) and, for policy gates, the *reason string* from the policy engine. "Denied" without a reason trains engineers to override the gate. "Denied: `resource.requests.cpu > 4` — exceeded namespace budget" trains them to fix the request. The difference is the word "budget" versus a shrug.
+
+---
+
+## A Complete Minimal Template
+
+Here's a copy-paste starting point. It assumes a Harness pipeline with Build → Test → Policy → Deploy stages and a shell-based step runner.
+
+```yaml
+# pipeline-observable.yaml
+# Drop into your Harness pipeline definition (or import as a template)
+
+variables:
+  schema_version: "1.0"
+  telemetry_endpoint: "{{ secrets.TELEMETRY_ENDPOINT }}"  # S3 presigned, HTTP, etc.
+
+stages:
+  - name: Build
+    spec:
+      steps:
+        - type: shell
+          name: init
+          spec:
+            script: |
+              source /scripts/emit_event.sh
+              emit_event "pipeline" "init" "success" \
+                "git_sha=$GIT_SHA branch=$BRANCH triggered_by=$TRIGGERED_BY"
+
+        - type: shell
+          name: compile
+          spec:
+            script: |
+              source /scripts/emit_event.sh
+              t0=$(date +%s%3N)
+              emit_event "build" "compile" "running"
+              if cargo build --release 2>/tmp/c.err; then
+                t1=$(date +%s%3N)
+                emit_event "build" "compile" "success" "duration_ms=$((t1-t0))"
+              else
+                emit_event "build" "compile" "failure" \
+                  "exit_code=$? code=COMPILE_ERROR stderr=$(tail -3 /tmp/c.err)"
+                exit 1
+              fi
+
+  - name: Test
+    spec:
+      steps:
+        - type: shell
+          name: unit
+          spec:
+            script: |
+              source /scripts/emit_event.sh
+              t0=$(date +%s%3N)
+              emit_event "test" "unit" "running"
+              if cargo test -- --nocapture 2>/tmp/t.err; then
+                t1=$(date +%s%3N)
+                emit_event "test" "unit" "success" "duration_ms=$((t1-t0))"
+              else
+                failed=$(grep -c 'FAILED' /tmp/t.err || echo 0)
+                emit_event "test" "unit" "failure" \
+                  "code=TEST_FAILURE failed_count=$failed"
+                exit 1
+              fi
+
+  - name: Policy
+    spec:
+      steps:
+        - type: shell
+          name: opa-gate
+          spec:
+            script: |
+              source /scripts/emit_event.sh
+              emit_event "policy" "opa-eval" "running"
+              if opa eval -f json -d policies/ "data.gates.deploy" -i input.json \
+                   | jq -e '.result[0].expressions[0].value == "allow"' > /dev/null; then
+                emit_event "policy" "opa-eval" "success" "verdict=allow"
+              else
+                reason=$(opa eval -f json -d policies/ "data.gates.deploy" -i input.json \
+                            | jq -r '.result[0].expressions[0].data // "unknown"')
+                emit_event "policy" "opa-eval" "failure" \
+                  "code=POLICY_VIOLATION reason=$reason"
+                exit 1
+              fi
+
+  - name: Deploy
+    spec:
+      steps:
+        - type: shell
+          name: canary
+          spec:
+            script: |
+              source /scripts/emit_event.sh
+              t0=$(date +%s%3N)
+              emit_event "deploy" "canary" "running"
+              # ... your deploy command ...
+              # emit success or failure with duration
+```
+
+The `emit_event.sh` helper from Step 2 goes in `/scripts/` (or gets injected by your base image). The entire observability layer is **~40 lines of shell + one JSON schema file**. No agents, no sidecars, no SDKs. Just a function and a `curl`.
+
+---
+
+## How This Fits Into the Broader Harness
+
+This observability layer is one axis of the autonomous agent harness we're building across this series. It composes with:
+
+- **Policy-as-code gates** ([Harness: Policy-as-Code Guardrails for Every Deploy](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/)) — the policy stage's structured emission is what makes a gate *auditable* rather than *authoritarian*. When an agent (or a junior dev) asks "why was my deploy blocked?", the answer is a query, not a meeting.
+
+- **Zero-downtime deployment** ([Harness: Crafting Zero-Downtime Pipelines from First Commit](/posts/2026-11-20-harness-crafting-zero-downtime-pipelines-from-first-commit/)) — canary metrics, rollback triggers, and health-check results are all events in the same stream. A rollback is a `stage=deploy, step=rollback, status=triggered` event with a `reason` field. You can query "how often do canaries roll back and why?" without reading deploy logs.
+
+- **Spec compliance checklists** (upcoming) — when the harness enforces "every PR must include a changelog entry," the enforcement is a policy gate, and its pass/fail is a telemetry event. The audit trail is automatic.
+
+- **UI constraint enforcement** (upcoming) — Lighthouse scores, accessibility audits, and bundle-size budgets run as pipeline stages. Their structured output feeds the same store. "The bundle grew 12% this sprint" becomes a query, not a manual diff.
+
+The pattern is consistent: **each SDLC phase the harness touches emits structured telemetry into one store, correlated by `pipeline_run_id`.** The agent (or the human) queries that store to make the next decision. Observability is the *memory* of the harness. Without it, every decision starts from scratch.
+
+---
+
+## Best Practices Summary
+
+1. **Schema first, dashboards last.** Agree on the JSON envelope before writing any pipeline YAML. Lint it. Version it.
+2. **Emit on every transition, not just failures.** Success events are how you compute SLOs and trends.
+3. **Use a controlled error-code vocabulary.** `COMPILE_ERROR`, `TEST_TIMEOUT`, `POLICY_VIOLATION`. Not "something went wrong."
+4. **Capture the environment fingerprint.** Image digest, toolchain version, env hash. It's the difference between "reproducible" and "hopeful."
+5. **Start with stdout + S3.** You don't need a Kafka cluster on day one. A `curl` to a presigned URL is a telemetry pipeline.
+6. **Make the policy gate verbose.** The `reason` field is the single highest-ROI piece of telemetry. It converts a gate from a black box into a teacher.
+7. **Query before you dashboard.** If you can't answer "why did run X fail?" in one SQL query, the schema is incomplete. Fix the schema, not the dashboard.
+8. **Treat the pipeline run ID as a first-class citizen.** It should appear in your incident tickets, your Slack alerts, and your postmortems. It's the join key between CI, deploy, and production telemetry.
+
+---
+
+## What You Can Do Today
+
+| Time | Action |
+|---|---|
+| 10 min | Write the JSON Schema for your event envelope. Commit it to the repo. |
+| 30 min | Add the `emit_event.sh` helper. Wire it into your Build and Test stages. |
+| 1 hr | Point `TELEMETRY_ENDPOINT` at an S3 bucket. Run a pipeline. `aws s3 ls` to confirm events landed. |
+| 2 hr | Write 3 Athena queries: failure rate by stage, p95 duration by branch, last 10 policy denials. |
+| 1 day | Add the policy-gate and deploy stages to the emission. Set up one alert (failure spike). |
+
+You don't need a platform team. You don't need a new tool. You need a 20-line shell function, a JSON schema, and the discipline to emit a structured event at every step. That's the black box, opened.
+
+The pipeline still fails at 2:47 a.m. But now you open your query console, type the `pipeline_run_id` from the Slack alert, and in four seconds you see: *which* step, *what* error code, *which* commit, *which* toolchain version, and *how long* it took before it died. You fix it. You push. The next run's telemetry confirms the fix.
+
+Good luck is no longer in the loop.

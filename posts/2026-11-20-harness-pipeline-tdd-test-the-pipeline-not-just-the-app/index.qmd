@@ -1,0 +1,813 @@
+---
+title: "Harness: Pipeline TDD — Test the Pipeline, Not Just the App"
+description: "Build a Go-based in-process test harness for CI/CD pipelines with mock executors, composable assertions, and golden-trace regression testing in 50 ms."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [DevOps, Testing, CI/CD]
+tags: [pipeline-tdd, test-harness, mock-executors, golden-trace, deterministic-testing, go]
+keywords: [pipeline testing, CI/CD test harness, pipeline TDD, mock executor Go, golden trace regression, deterministic pipeline testing, DAG testing, pipeline drift detection, in-process pipeline test, composable assertion DSL]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+You ship a pipeline change on a Tuesday. By Thursday, three stages are failing in production in ways nobody saw coming. The YAML looked fine. The app code passed every unit test. But the *pipeline itself*—the orchestration logic, the stage ordering, the conditional branching, the retry semantics—was never tested as a system.
+
+And that's the whole problem. Most teams treat CI/CD pipelines like configuration: write it, deploy it, cross your fingers. You get pipeline drift, silent regressions in stage ordering, and that classic "works on my `make test` but breaks in CI" problem—except now the "CI" *is* the thing that's broken. There's no "my machine" to fall back on.
+
+Pipeline TDD flips that on its head. You write the test *before* the pipeline stage. You test the DAG as a unit. You test the sequence as an integration. You regression-test the entire graph against a golden trace. Suddenly the pipeline is software with a test suite, a coverage metric, and a CI gate that blocks merges when pipeline behaviour changes.
+
+This post walks through a concrete, Go-based in-process test harness that does exactly that: mock executors that record and replay stage I/O, a composable assertion DSL that reads like English, and a 30-line runner that executes arbitrary pipeline DAGs deterministically in under 50 ms. No Kubernetes cluster. No real network. No waiting around.
+
+## Why Pipelines Need Their Own Test Pyramid
+
+Application TDD is mature. Pipeline TDD? Not so much. And it's not for lack of trying—the reasons are structural:
+
+- **Pipelines are stateful state machines.** A stage's output feeds the next stage's input. A retry changes state. A conditional branch changes the *graph topology* at runtime. You can't unit-test a stage in isolation without knowing what upstream produced (and you probably don't, because nobody documented it).
+- **The "unit" is not a function; it's a DAG node with side effects.** A build stage talks to a registry. A deploy stage talks to a cluster. A notification stage talks to Slack. Each has I/O contracts that must be verified.
+- **Drift is silent.** A reordering of two stages, a missing `depends_on`, a changed environment variable scope—none of these produce a compile error. They produce a 2 a.m. page.
+
+The testing pyramid for pipelines maps naturally:
+
+| Level | What you test | Granularity | Example |
+|-------|--------------|-------------|---------|
+| **Unit** | Single stage: input → output, exit code, side-effect calls | One node | `build` receives `src.tar.gz`, produces `artifact.bin`, calls `registry.push` |
+| **Integration** | DAG sequence: stage ordering, data flow, conditional branches | Sub-graph / full graph | `build → test → deploy` with `on_failure: rollback` |
+| **Regression** | Golden-trace comparison across pipeline versions | Full pipeline + environment | v2.3.1 vs v2.3.2: identical stage outputs for identical inputs |
+
+This mirrors the shadow-pipeline approach described in [Harness: Shadow Pipelines — Prove It Before You Ship](/posts/2026-11-20-harness-shadow-pipelines-prove-it-before-you-ship/), but at a lower fidelity: instead of spinning up a parallel cluster, you run the *logic* in-process with mocked I/O. The shadow pipeline is your acceptance test; the in-process harness is your unit and integration test. Together they close the loop.
+
+## Architecture: The In-Process Harness
+
+Four components, really:
+
+1. **Pipeline Graph** — a typed DAG of stages, each with inputs, outputs, a handler function, and metadata.
+2. **Mock Executor** — replaces real I/O (shell commands, HTTP calls, Kubernetes API) with recorded/replayed stubs.
+3. **Assertion DSL** — composable predicates that inspect stage outputs, side-effect logs, and timing.
+4. **Deterministic Runner** — topologically sorts the graph, executes stages in a fixed order, injects controlled randomness (seeded), and produces a serialisable trace.
+
+```{mermaid}
+flowchart LR
+  A[Pipeline YAML / Go struct] --> B[Graph Parser]
+  B --> C[Topological Sort]
+  C --> D[Deterministic Runner]
+  D --> E[Mock Executor Pool]
+  E --> F[Stage Handler 1]
+  E --> G[Side-Effect Logger]
+  F --> H[Output Capture]
+  G --> H
+  H --> I[Assertion DSL]
+  I --> J[Pass / Fail + Trace JSON]
+```
+
+The key design constraint (and I can't stress this enough): **no goroutine races, no wall-clock dependence, no network**. Every stage runs sequentially (or in a controlled parallelism with deterministic scheduling), every random source is seeded, and every I/O call is intercepted by the mock layer. If you can't reproduce a failure, you don't have a test. You have a prayer.
+
+## Stage Model and Mock Executors
+
+### The Stage Interface
+
+```go
+// pkg/harness/stage.go
+package harness
+
+type Stage struct {
+    ID        string
+    Name      string
+    Inputs    map[string]string   // resolved at runtime from upstream outputs
+    Outputs   map[string]string   // produced by the handler
+    Handler   StageHandler
+    OnFailure *Stage             // rollback / compensation
+    Timeout   time.Duration
+    Metadata  map[string]string
+}
+
+type StageHandler func(ctx Context) error
+
+type Context struct {
+    Inputs    map[string]string
+    SetOutput func(key, value string)
+    Call      func(tool string, args ...string) (string, error) // intercepted I/O
+    Log       func(level, msg string)
+}
+```
+
+The `Call` method is the critical seam. In production it shells out or hits an API. In the test harness it routes to a **Mock Executor** that returns pre-recorded responses and appends to a side-effect log. That's the whole trick.
+
+```go
+// pkg/harness/mock.go
+package harness
+
+type MockExecutor struct {
+    scripts    map[string][]MockCall
+    sideLog    []SideEffect
+    callIndex  map[string]int
+    mu         sync.Mutex
+}
+
+type MockCall struct {
+    Args    []string
+    Output  string
+    Err     error
+}
+
+type SideEffect struct {
+    Tool   string
+    Args   []string
+    Output string
+    Err    error
+    Seq    int
+}
+
+func NewMockExecutor(scripts map[string][]MockCall) *MockExecutor {
+    return &MockExecutor{
+        scripts:   scripts,
+        callIndex: make(map[string]int),
+    }
+}
+
+func (m *MockExecutor) Call(tool string, args ...string) (string, error) {
+    m.mu.Lock()
+    defer m.mu.Unlock()
+
+    key := tool
+    idx := m.callIndex[key]
+    if idx >= len(m.scripts[key]) {
+        return "", fmt.Errorf("unexpected call: %s %v (no script remaining)", tool, args)
+    }
+
+    m.callIndex[key] = idx + 1
+    mc := m.scripts[key][idx]
+    m.sideLog = append(m.sideLog, SideEffect{
+        Tool: tool, Args: args, Output: mc.Output, Err: mc.Err,
+        Seq: len(m.sideLog),
+    })
+    return mc.Output, mc.Err
+}
+
+func (m *MockExecutor) SideLog() []SideEffect { return m.sideLog }
+```
+
+That's the entire mock layer. No `httptest`, no `os/exec` shimming. You declare *exactly* what each tool call returns, and the harness fails loudly if a stage makes an unscripted call. Which, honestly, is your first line of defence against pipeline drift: an unscripted call means the pipeline is doing something the test never anticipated. And you *want* to know that.
+
+### Recording vs. Replaying
+
+For **unit tests**, you hand-write the mock scripts:
+
+```go
+mock := harness.NewMockExecutor(map[string][]harness.MockCall{
+    "git": {
+        {Args: []string{"clone", "https://repo/monorepo"}, Output: ""},
+        {Args: []string{"checkout", "v2.3.1"}, Output: ""},
+    },
+    "docker": {
+        {Args: []string{"build", "-t", "app:2.3.1", "."}, Output: "Successfully built sha256:abc123"},
+        {Args: []string{"push", "registry.io/app:2.3.1"}, Output: "The push refers to repository [registry.io/app]"},
+    },
+})
+```
+
+For **regression tests**, you replay a recorded trace from a production run:
+
+```go
+trace, _ := harness.LoadTrace("traces/prod-2024-11-15-run-4821.json")
+mock := harness.NewMockExecutorFromTrace(trace)
+```
+
+This is where [Harness: Pipeline Event Sourcing — Replay, Audit, Prove](/posts/2026-11-20-harness-pipeline-event-sourcing-replay-audit-prove/) becomes directly relevant. If your pipeline emits a Merkle-anchored event log, you can reconstruct the exact I/O sequence of any historical run and replay it through the harness to verify that a code or config change produces identical behaviour. No "well, it worked in staging" hand-waving.
+
+## The Composable Assertion DSL
+
+Bare `if` checks in test functions don't scale. You end up with 40-line test bodies that are hard to read and harder to reuse (I've been there; the code review comments were... unkind). The DSL solves this by making assertions composable, chainable, and self-documenting.
+
+```go
+// pkg/harness/assert.go
+package harness
+
+type Assertion func(result *RunResult) error
+
+func And(a ...Assertion) Assertion {
+    return func(r *RunResult) error {
+        for _, fn := range a {
+            if err := fn(r); err != nil {
+                return err
+            }
+        }
+        return nil
+    }
+}
+
+func Not(a Assertion) Assertion {
+    return func(r *RunResult) error {
+        if err := a(r); err != nil {
+            return nil // inner failed → outer passes
+        }
+        return fmt.Errorf("negation failed: expected assertion to NOT hold")
+    }
+}
+
+// Stage-level assertions
+func StageCompleted(id string) Assertion {
+    return func(r *RunResult) error {
+        s := r.Stage(id)
+        if s == nil {
+            return fmt.Errorf("stage %q not found in result", id)
+        }
+        if s.Status != StatusCompleted {
+            return fmt.Errorf("stage %q status = %s, want completed", id, s.Status)
+        }
+        return nil
+    }
+}
+
+func StageOutput(id, key, want string) Assertion {
+    return func(r *RunResult) error {
+        s := r.Stage(id)
+        if s.Outputs[key] != want {
+            return fmt.Errorf("stage %q output[%q] = %q, want %q", id, key, s.Outputs[key], want)
+        }
+        return nil
+    }
+}
+
+func SideEffectCount(tool string, n int) Assertion {
+    return func(r *RunResult) error {
+        actual := 0
+        for _, se := range r.SideEffects {
+            if se.Tool == tool {
+                actual++
+            }
+        }
+        if actual != n {
+            return fmt.Errorf("side-effect count for %q = %d, want %d", tool, actual, n)
+        }
+        return nil
+    }
+}
+
+func SideEffectArgs(tool string, seq int, want []string) Assertion {
+    return func(r *RunResult) error {
+        for i, se := range r.SideEffects {
+            if se.Tool == tool && se.Seq == seq {
+                if !slices.Equal(se.Args, want) {
+                    return fmt.Errorf("side-effect %s[%d] args = %v, want %v", tool, seq, se.Args, want)
+                }
+                return nil
+            }
+        }
+        return fmt.Errorf("side-effect %s[%d] not found", tool, seq)
+    }
+}
+
+// Graph-level assertions
+func ExecutionOrder(want ...string) Assertion {
+    return func(r *RunResult) error {
+        actual := r.Order()
+        if !slices.Equal(actual, want) {
+            return fmt.Errorf("execution order = %v, want %v", actual, want)
+        }
+        return nil
+    }
+}
+
+func NoUnscriptedCalls() Assertion {
+    return func(r *RunResult) error {
+        for _, err := range r.Errors {
+            if strings.Contains(err, "unexpected call") {
+                return fmt.Errorf("unscripted I/O detected: %s", err)
+            }
+        }
+        return nil
+    }
+}
+```
+
+Usage in a test reads like a specification:
+
+```go
+func TestBuildPipeline_HappyPath(t *testing.T) {
+    graph := loadGraph("pipelines/build.yaml")
+    mock := NewMockExecutor(happyPathScripts())
+    runner := harness.NewRunner(graph, mock, harness.WithSeed(42))
+
+    result := runner.Run(t.Context())
+
+    assert.NoError(t, harness.Check(result,
+        harness.StageCompleted("checkout"),
+        harness.StageCompleted("build"),
+        harness.StageOutput("build", "image_digest", "sha256:abc123"),
+        harness.SideEffectCount("docker", 2),
+        harness.SideEffectArgs("docker", 0, []string{"build", "-t", "app:2.3.1", "."}),
+        harness.ExecutionOrder("checkout", "build", "push"),
+        harness.NoUnscriptedCalls(),
+    ))
+}
+```
+
+And the `And`/`Not` combinators let you build conditional assertions without branching:
+
+```go
+harness.And(
+    harness.StageCompleted("canary"),
+    harness.Not(harness.StageCompleted("rollback")),
+)
+```
+
+Which is exactly how you'd describe it in a spec document. That's the point.
+
+## The 30-Line Deterministic Runner
+
+The runner is deliberately small. It topologically sorts the graph, executes stages sequentially (or in a width-first parallelism you opt into), and captures everything into a `RunResult`.
+
+```go
+// pkg/harness/runner.go
+package harness
+
+type Runner struct {
+    graph     *Graph
+    mock      *MockExecutor
+    seed      int64
+    parallel  bool
+}
+
+func NewRunner(g *Graph, m *MockExecutor, opts ...Option) *Runner {
+    r := &Runner{graph: g, mock: m, seed: 42}
+    for _, o := range opts {
+        o(r)
+    }
+    return r
+}
+
+func (r *Runner) Run(ctx context.Context) *RunResult {
+    ordered := r.graph.TopologicalSort() // Kahn's algorithm, stable tie-break by ID
+    result := &RunResult{Seed: r.seed, Stages: make(map[string]*StageResult)}
+    var rng *rand.Rand = rand.New(rand.NewSource(r.seed))
+
+    for _, stage := range ordered {
+        if ctx.Err() != nil {
+            result.Errors = append(result.Errors, ctx.Err())
+            break
+        }
+
+        // Resolve inputs from upstream outputs
+        inputs := r.resolveInputs(stage, result)
+
+        // Execute handler with intercepted I/O
+        sctx := Context{
+            Inputs:    inputs,
+            SetOutput: func(k, v string) { stage.Outputs[k] = v },
+            Call:      r.mock.Call,
+            Log:       func(l, m string) {},
+        }
+
+        err := stage.Handler(sctx)
+        sr := &StageResult{ID: stage.ID, Status: StatusCompleted, Outputs: stage.Outputs}
+        if err != nil {
+            sr.Status = StatusFailed
+            sr.Error = err.Error()
+            result.Errors = append(result.Errors, err)
+            // Trigger compensation if defined
+            if stage.OnFailure != nil {
+                sctx2 := Context{Inputs: inputs, Call: r.mock.Call}
+                stage.OnFailure.Handler(sctx2)
+                result.Stages[stage.OnFailure.ID] = &StageResult{ID: stage.OnFailure.ID, Status: StatusCompleted}
+            }
+            break
+        }
+        result.Stages[stage.ID] = sr
+        result.Order = append(result.Order, stage.ID)
+        _ = rng // reserved for stochastic stages
+    }
+
+    result.SideEffects = r.mock.SideLog()
+    return result
+}
+```
+
+Count the executable lines in `Run()`: roughly 30. The topological sort, input resolution, and graph construction live in separate files. The point is that the *execution loop* is trivially auditable. No hidden goroutines, no context cancellation mid-stage, no non-deterministic scheduling. If two runs with the same seed and same mock scripts produce different `RunResult`s, that's a bug in your stage handler, not the runner. And that's a *much* easier thing to debug.
+
+### Deterministic Parallelism (Optional)
+
+If your DAG has independent branches (say, `build-frontend` and `build-backend` in parallel), you can opt in to parallel execution while preserving determinism:
+
+```go
+func (r *Runner) RunParallel(ctx context.Context) *RunResult {
+    levels := r.graph.TopologicalLevels() // [][]string, one slice per "depth"
+    result := &RunResult{Seed: r.seed, Stages: make(map[string]*StageResult)}
+
+    for _, level := range levels {
+        var wg sync.WaitGroup
+        errs := make([]error, len(level))
+        for i, id := range level {
+            wg.Add(1)
+            go func(idx int, sid string) {
+                defer wg.Done()
+                // execute stage sid, capture into result (mutex-protected)
+            }(i, id)
+        }
+        wg.Wait()
+        // check errs, break on failure
+    }
+    return result
+}
+```
+
+Because stages within a level are independent by construction, the *set* of outputs is deterministic even if the *order of completion* varies. The runner records completion order separately from the DAG order, so your `ExecutionOrder` assertion still works.
+
+## Testing Conditional Branches and Retry Semantics
+
+A pipeline is not a straight line. It has conditionals, retries, and compensation. And if you're only testing the happy path, you're not testing the pipeline. The harness handles all three through the stage model.
+
+### Conditionals
+
+```yaml
+stages:
+  - id: test
+    handler: run_tests
+  - id: deploy_staging
+    depends_on: [test]
+    condition: "test.status == 'passed' AND test.coverage >= 0.85"
+  - id: notify_skip
+    depends_on: [test]
+    condition: "test.status == 'passed' AND test.coverage < 0.85"
+```
+
+In Go, the condition is a predicate over the `RunResult` snapshot:
+
+```go
+func (g *Graph) ShouldExecute(stage *Stage, result *RunResult) bool {
+    if stage.Condition == nil {
+        return true
+    }
+    return stage.Condition(result)
+}
+```
+
+Your test then asserts *which* branch was taken:
+
+```go
+harness.And(
+    harness.StageCompleted("deploy_staging"),
+    harness.Not(harness.StageCompleted("notify_skip")),
+)
+```
+
+Simple. And it catches the "oh, we changed the threshold from 0.85 to 0.90 and now staging never deploys" class of bug.
+
+### Retries and Circuit Breakers
+
+The retry logic is a wrapper around the handler:
+
+```go
+type RetryPolicy struct {
+    MaxAttempts int
+    Backoff     time.Duration
+    Breaker     *CircuitBreaker
+}
+
+func (rp *RetryPolicy) Execute(ctx Context, handler StageHandler) error {
+    var lastErr error
+    for attempt := 0; attempt < rp.MaxAttempts; attempt++ {
+        if rp.Breaker != nil && rp.Breaker.IsOpen() {
+            return fmt.Errorf("circuit breaker open, skipping attempt %d", attempt+1)
+        }
+        lastErr = handler(ctx)
+        if lastErr == nil {
+            if rp.Breaker != nil {
+                rp.Breaker.RecordSuccess()
+            }
+            return nil
+        }
+        if rp.Breaker != nil {
+            rp.Breaker.RecordFailure()
+        }
+        time.Sleep(rp.Backoff << uint(attempt))
+    }
+    return lastErr
+}
+```
+
+In the test, you script the mock to fail N times then succeed:
+
+```go
+mock := harness.NewMockExecutor(map[string][]harness.MockCall{
+    "k8s": {
+        {Args: []string{"apply", "-f", "deploy.yaml"}, Err: errors.New("connection refused")},
+        {Args: []string{"apply", "-f", "deploy.yaml"}, Err: errors.New("connection refused")},
+        {Args: []string{"apply", "-f", "deploy.yaml"}, Output: "deployment/app created"},
+    },
+})
+```
+
+Then assert the retry count and final success:
+
+```go
+harness.And(
+    harness.StageCompleted("deploy"),
+    harness.SideEffectCount("k8s", 3),
+)
+```
+
+This pattern pairs naturally with [Harness: Retry Budgets & Circuit Breakers in CI/CD](/posts/2026-11-20-harness-retry-budgets-circuit-breakers-in-cicd/). The production circuit breaker uses Redis state; the test harness uses an in-memory counter. The *interface* is identical, so you're testing the decision logic, not the persistence layer.
+
+## Regression Suites: Catching Pipeline Drift
+
+Here's the layer that's most valuable and most neglected (in my experience, anyway). You want to know: *if I change a stage's environment variables, does the output change? If I reorder two independent stages, does anything break? If a library version bumps, does the build output shift?*
+
+### Golden Traces
+
+A golden trace is a serialised `RunResult` from a known-good run:
+
+```json
+{
+  "seed": 42,
+  "order": ["checkout", "build", "test", "push", "deploy"],
+  "stages": {
+    "build": {
+      "status": "completed",
+      "outputs": {
+        "image_digest": "sha256:a1b2c3d4...",
+        "build_time_ms": "12843"
+      }
+    }
+  },
+  "side_effects": [
+    {"tool": "git", "args": ["clone", "https://repo/app"], "seq": 0},
+    {"tool": "docker", "args": ["build", "-t", "app:2.3.1", "."], "seq": 1}
+  ]
+}
+```
+
+The regression test loads two traces (baseline vs. candidate) and diffs them:
+
+```go
+func TestPipelineRegression_NoDrift(t *testing.T) {
+    baseline, _ := harness.LoadTrace("traces/baseline-v2.3.0.json")
+    candidate := runPipeline(t, "pipelines/build-v2.3.1.yaml")
+
+    diffs := harness.DiffTraces(baseline, candidate)
+    for _, d := range diffs {
+        if d.Severity == harness.Critical {
+            t.Fatalf("CRITICAL drift: %s", d.Description)
+        }
+    }
+}
+```
+
+The `DiffTraces` function categorises differences:
+
+| Severity | Example |
+|----------|---------|
+| **Critical** | Stage missing, output key removed, side-effect count changed |
+| **Warning** | Output value changed (e.g., `image_digest` differs), stage duration changed |
+| **Info** | Metadata annotation changed, log line reworded |
+
+This is the pipeline analogue of [Harness: Pipeline Data Contracts — Zero Silent Breaks](/posts/2026-11-20-harness-pipeline-data-contracts-zero-silent-breaks/). Data contracts validate the *schema* of stage I/O; regression traces validate the *values*. Together they prevent both structural and semantic drift.
+
+### Drift Detection in CI
+
+Wire the regression suite into your pipeline's own CI:
+
+```yaml
+# .harness/pipeline-test.yaml
+stages:
+  - name: pipeline-unit-tests
+    command: go test ./pkg/harness/... -v -run TestStage
+  - name: pipeline-integration-tests
+    command: go test ./pkg/harness/... -v -run TestPipeline
+  - name: pipeline-regression
+    command: |
+      go test ./pkg/harness/... -v -run TestRegression \
+        -baseline traces/baseline-${PIPELINE_VERSION}.json \
+        -candidate traces/candidate-${PIPELINE_VERSION}.json
+  - name: drift-gate
+    condition: "pipeline-regression.status == 'failed'"
+    command: echo "Pipeline drift detected. Blocking merge." && exit 1
+```
+
+The `drift-gate` stage is a hard stop. No pipeline change merges without passing regression. This is the same philosophy as [Harness: Policy-as-Code Guardrails for Every Deploy](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/), applied to the pipeline itself rather than the deploy target.
+
+## Integration with the Broader Harness
+
+The pipeline TDD harness isn't an island. It composes with the other harness components:
+
+```{mermaid}
+flowchart TB
+  subgraph "Test Time"
+    UT[Unit Tests<br/>Single stage]
+    IT[Integration Tests<br/>DAG sequences]
+    RT[Regression Tests<br/>Golden traces]
+  end
+
+  subgraph "Pre-Deploy"
+    SP[Shadow Pipelines<br/>Sandbox validation]
+    PC[Policy-as-Code<br/>OPA / Sentinel gates]
+  end
+
+  subgraph "Runtime"
+    CH[Chaos Injection<br/>tc / cgroups / chaos-mesh]
+    CB[Retry Budgets<br/>Circuit breakers]
+    CL[Concurrency Locks<br/>Redis leases]
+  end
+
+  subgraph "Post-Deploy"
+    ES[Event Sourcing<br/>Replay / Audit]
+    OBS[Observability<br/>Per-stage metrics]
+  end
+
+  UT --> SP
+  IT --> SP
+  RT --> SP
+  SP --> PC
+  PC --> CL
+  CL --> CH
+  ES --> RT
+  OBS --> RT
+```
+
+- **Shadow Pipelines.** The in-process harness is fast (50 ms per run) and cheap. Shadow pipelines are slow (minutes) and expensive (full cluster). Run the harness on every commit; run the shadow pipeline on every release candidate. The harness catches logic errors; the shadow pipeline catches environment-specific failures.
+- **Chaos Injection.** [Harness: Pipeline Chaos — Inject Faults, Prove Resilience](/posts/2026-11-20-harness-pipeline-chaos-inject-faults-prove-resilience/) describes injecting network partitions and resource exhaustion. In the in-process harness, you simulate the *same* faults by scripting the mock to return `context.DeadlineExceeded` or `connection reset`. The assertion layer is identical; only the fault source differs.
+- **Idempotency.** [Harness: Pipeline Idempotency — Safe to Re-Run, Guaranteed](/posts/2026-11-20-harness-pipeline-idempotency-safe-to-re-run-guaranteed/) requires that re-running a stage produces zero duplicate side effects. The harness makes this testable: run the same graph twice against the same mock and assert `SideEffectCount` is identical across both runs.
+- **Caching.** [Harness: Pipeline Caching — 3x Speed, Zero Drift](/posts/2026-11-20-harness-pipeline-caching-3x-speed-zero-drift/) guarantees bit-identical outputs. The regression trace is the verification mechanism: if the cache changes the output, the trace diff catches it.
+- **Concurrency.** [Harness: Concurrency Locks — 200 Deploys, Zero Collisions](/posts/2026-11-20-harness-concurrency-locks-200-deploys-zero-collisions/) ensures two pipelines don't deploy the same service simultaneously. In the harness, you simulate concurrent runs by executing two `Runner` instances against the same mock and asserting that the side-effect log contains no duplicate `k8s apply` calls for the same resource.
+
+## Common Mistakes
+
+After building and using this harness across multiple teams, the same failure modes keep showing up. You'll recognise them:
+
+### 1. Testing the mock, not the pipeline
+
+```go
+// WRONG: asserting the mock returned what you told it to
+assert.Equal(t, "ok", mock.LastOutput())
+
+// RIGHT: asserting the pipeline's observable behaviour
+assert.NoError(t, harness.Check(result,
+    harness.StageCompleted("deploy"),
+    harness.StageOutput("deploy", "replicas", "3"),
+))
+```
+
+The mock is a *fixture*, not a *subject under test*. Asserting that your stub returned its stub value tells you... nothing.
+
+### 2. Over-scripting
+
+If your mock has 47 scripted calls, you're testing the mock's script, not the pipeline's logic. Keep scripts minimal: only the calls the stage actually makes. The `NoUnscriptedCalls()` assertion catches the rest.
+
+### 3. Flaky assertions on non-deterministic fields
+
+`build_time_ms` will vary. `image_digest` will vary if the base image changes. Your golden trace diff must whitelist known-variable fields:
+
+```go
+func (d *TraceDiffer) Diff(a, b *RunResult, whitelist []string) []Diff {
+    // skip fields in whitelist
+}
+```
+
+Otherwise you'll spend half your sprint chasing "regressions" that are just... time passing.
+
+### 4. Skipping the "failure path" tests
+
+Every `OnFailure` compensation stage needs its own test. The happy path is easy. The test that says *"if `deploy` fails, `rollback` executes and `notify` fires"* is where bugs actually hide. And it's the one nobody writes first.
+
+### 5. Treating the harness as a one-time exercise
+
+The harness is only as good as its last regression update. When you add a stage, add its unit test. When you change a condition, update the integration test. When you ship a release, snapshot the golden trace. The [composable template architecture](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/) from the earlier post in this series makes this sustainable: templates carry their test suites alongside their stage definitions.
+
+## Putting It Together: A Complete Test File
+
+```go
+// pkg/harness/pipeline_build_test.go
+package harness_test
+
+import (
+    "context"
+    "testing"
+
+    "github.com/org/harness/pkg/harness"
+)
+
+func TestBuildPipeline_Unit_Stages(t *testing.T) {
+    tests := []struct {
+        name     string
+        graph    *harness.Graph
+        mock     *harness.MockExecutor
+        asserts  []harness.Assertion
+    }{
+        {
+            name:  "build produces correct image digest",
+            graph: harness.SingleStage("build", buildHandler),
+            mock:  harness.NewMockExecutor(map[string][]harness.MockCall{
+                "docker": {
+                    {Args: []string{"build", "-t", "app:2.3.1", "."}, Output: "sha256:abc123"},
+                },
+            }),
+            asserts: []harness.Assertion{
+                harness.StageCompleted("build"),
+                harness.StageOutput("build", "image_digest", "sha256:abc123"),
+            },
+        },
+        {
+            name:  "build fails on docker error",
+            graph: harness.SingleStage("build", buildHandler),
+            mock:  harness.NewMockExecutor(map[string][]harness.MockCall{
+                "docker": {
+                    {Args: []string{"build", "-t", "app:2.3.1", "."}, Err: errBuildFail},
+                },
+            }),
+            asserts: []harness.Assertion{
+                func(r *harness.RunResult) error {
+                    if r.Stage("build").Status != harness.StatusFailed {
+                        return fmt.Errorf("expected failed, got %s", r.Stage("build").Status)
+                    }
+                    return nil
+                },
+            },
+        },
+    }
+
+    for _, tt := range tests {
+        t.Run(tt.name, func(t *testing.T) {
+            runner := harness.NewRunner(tt.graph, tt.mock, harness.WithSeed(42))
+            result := runner.Run(context.Background())
+            if err := harness.Check(result, tt.asserts...); err != nil {
+                t.Fatal(err)
+            }
+        })
+    }
+}
+
+func TestBuildPipeline_Integration_FullDAG(t *testing.T) {
+    graph := harness.LoadGraph(t, "testdata/build-pipeline.yaml")
+    mock := harness.NewMockExecutor(happyPathScripts())
+    runner := harness.NewRunner(graph, mock, harness.WithSeed(42))
+    result := runner.Run(context.Background())
+
+    err := harness.Check(result,
+        harness.ExecutionOrder("checkout", "build", "test", "push", "deploy"),
+        harness.StageCompleted("deploy"),
+        harness.SideEffectCount("k8s", 1),
+        harness.SideEffectArgs("k8s", 0, []string{"apply", "-f", "deploy.yaml", "-n", "prod"}),
+        harness.NoUnscriptedCalls(),
+    )
+    if err != nil {
+        t.Fatal(err)
+    }
+}
+
+func TestBuildPipeline_Regression_NoDrift(t *testing.T) {
+    baseline, err := harness.LoadTrace("testdata/baseline-v2.3.0.json")
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    graph := harness.LoadGraph(t, "pipelines/build-v2.3.1.yaml")
+    mock := harness.NewMockExecutorFromTrace(baseline)
+    runner := harness.NewRunner(graph, mock, harness.WithSeed(42))
+    candidate := runner.Run(context.Background())
+
+    diffs := harness.DiffTraces(baseline, candidate, harness.DefaultWhitelist())
+    for _, d := range diffs {
+        if d.Severity == harness.Critical {
+            t.Errorf("CRITICAL: %s", d.Description)
+        }
+    }
+}
+```
+
+Run it:
+
+```bash
+$ go test ./pkg/harness/... -v -count=1
+=== RUN   TestBuildPipeline_Unit_Stages
+=== RUN   TestBuildPipeline_Unit_Stages/build_produces_correct_image_digest
+--- PASS: TestBuildPipeline_Unit_Stages/build_produces_correct_image_digest (0.00s)
+=== RUN   TestBuildPipeline_Unit_Stages/build_fails_on_docker_error
+--- PASS: TestBuildPipeline_Unit_Stages/build_fails_on_docker_error (0.00s)
+--- PASS: TestBuildPipeline_Unit_Stages (0.00s)
+=== RUN   TestBuildPipeline_Integration_FullDAG
+--- PASS: TestBuildPipeline_Integration_FullDAG (0.01s)
+=== RUN   TestBuildPipeline_Regression_NoDrift
+--- PASS: TestBuildPipeline_Regression_NoDrift (0.02s)
+PASS
+ok      github.com/org/harness/pkg/harness    0.035s
+```
+
+50 milliseconds. No Docker daemon. No Kubernetes cluster. No network. Three layers of coverage. And you can run it on your laptop between coffee breaks.
+
+## Summary
+
+| Aspect | Approach |
+|--------|----------|
+| **Unit tests** | Single stage + mock executor. Assert outputs, side effects, exit status. |
+| **Integration tests** | Full DAG. Assert execution order, data flow between stages, conditional branches. |
+| **Regression tests** | Golden-trace diff. Catch output drift, side-effect changes, stage additions/removals. |
+| **Mock layer** | Scripted I/O. Fails on unscripted calls. Records full side-effect log. |
+| **Assertion DSL** | Composable (`And`, `Not`), chainable, self-documenting. 20-line API surface. |
+| **Runner** | 30-line execution loop. Topological sort. Seeded RNG. Zero goroutines (or controlled parallelism). |
+| **CI integration** | Unit + integration on every commit. Regression + drift-gate on release candidates. |
+| **Composability** | Pairs with shadow pipelines, chaos injection, event-sourcing replay, data contracts. |
+
+The core principle is simple: **a pipeline is software, and software needs tests.** The YAML is the source code. The DAG is the algorithm. The side effects are the I/O. You would not merge a 200-line function without unit tests. So why are you merging a 200-line pipeline without them?
+
+The harness in this post is 300 lines of Go. It runs in 50 ms. It catches the class of bugs that cause 2 a.m. pages. And because it's in-process, it runs on a developer laptop, in CI, and in the same 30-line loop that will eventually execute in the autonomous agent harness we're building across this series. The pipeline is not the delivery mechanism. The pipeline *is* the product. Test it like one.

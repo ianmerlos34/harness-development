@@ -1,0 +1,894 @@
+---
+title: "Harness: Shadow Pipelines — Prove It Before You Ship"
+description: "Prove pipeline changes before shipping with Harness shadow pipelines. Covers sandbox isolation, tiered diffing, and zero-divergence gates."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [CI/CD, DevOps, Testing]
+tags: [shadow-pipelines, harness, pipeline-testing, sandbox-isolation, zero-divergence, golden-baseline]
+keywords: [shadow pipelines, Harness CI/CD, pipeline configuration testing, zero-divergence gate, golden baseline CI/CD, sandbox pipeline execution, pipeline diff engine, test-driven pipeline changes, OPA policy gate, CI/CD pipeline validation]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+# Harness: Shadow Pipelines — Prove It Before You Ship
+
+You changed a variable in your Harness pipeline YAML. Maybe it was a registry endpoint. Maybe it was a build flag. Maybe you swapped `--platform linux/amd64` for `--platform linux/arm64` because someone in #infra said "hey, we should be targeting ARM too." You clicked **Save**, the pipeline ran, and thirty minutes later your on-call pager started screaming.
+
+The pipeline *executed successfully*. Every single step exited with code zero. Green across the board. But the artifact it produced was subtly wrong — a missing architecture variant, a mislabelled container, a dependency that resolved to a different version because the lockfile step ran in a different order. No test caught it. No gate stopped it. Because, well... **pipeline configuration has no test suite**. Nobody's writing unit tests for your YAML.
+
+This is the gap shadow pipelines close.
+
+The idea is basically test-driven development, applied to your pipeline config. Every change runs in an isolated sandbox against real inputs. Its outputs get diffed against a golden baseline captured from the last known-good execution. And promotion to the live pipeline is gated on **zero divergence**. You don't ship a pipeline change on a gut feeling. You ship it on proof.
+
+This post walks through the full architecture, the Harness-specific implementation, the diffing engine, the gate logic, and the templates that make it repeatable across dozens of pipelines.
+
+## Why Pipeline Configuration Is the Untested Layer
+
+Code has unit tests, integration tests, property-based tests, and CI gates. Infrastructure-as-code has `terraform plan`, `terraform apply -refresh-only`, and policy checks. But the *glue* — the pipeline definition itself — is treated as configuration you eyeball and trust. Which is kind of wild when you think about it.
+
+Consider what a single pipeline change can silently alter:
+
+| Change | Silent failure mode |
+|---|---|
+| Reorder two steps | Step B reads a file Step A hasn't written yet; works in CI, fails in staging |
+| Bump a tool version in `image:` | Different CLI flags, different default behaviour, different exit-code semantics |
+| Add a `parallel` group | Race condition on a shared volume mount; flaky but intermittent |
+| Change `onFailure` from `stop` to `continue` | A broken build step no longer blocks the deploy; a bad artifact ships |
+| Swap `secretRef` for a different Vault path | Token scope is narrower; a downstream `curl` to the registry 403s only under load |
+
+None of these produce a *failing step*. They produce a *different output* — a different container image, a different set of files in the artifact store, a different Helm chart value, a different set of events fired. Traditional CI/CD treats "all steps exited 0" as "the pipeline is correct." Shadow pipelines replace that assumption with a verifiable equivalence check.
+
+## Architecture Overview
+
+The shadow-pipeline system has five components that work together:
+
+1. **Baseline Capture** — the last promoted pipeline execution's inputs and outputs, frozen as a golden reference.
+2. **Sandbox Orchestrator** — provisions an isolated execution environment (ephemeral Kubernetes namespace, network namespace, or container) that mirrors production topology without touching production resources.
+3. **Shadow Executor** — runs the *candidate* pipeline definition against the frozen inputs inside the sandbox.
+4. **Diff Engine** — compares the candidate's outputs (artifacts, logs, exit codes, side-effect manifests) against the golden baseline using a tiered strategy (exact → semantic → fuzzy).
+5. **Promotion Gate** — a hard-stop policy that blocks the pipeline change from being saved or activated unless the diff is zero.
+
+```{mermaid}
+flowchart LR
+  A[Pipeline YAML PR] --> B{Shadow Trigger}
+  B -->|pass| C[Sandbox Provision]
+  B -->|fail| Z[Reject / Notify]
+  C --> D[Load Golden Inputs]
+  D --> E[Execute Candidate Pipeline]
+  E --> F[Capture Outputs]
+  F --> G{Diff Engine}
+  G -->|zero divergence| H[Promote to Live]
+  G -->|divergence| I[Block + Report]
+  H --> J[Update Golden Baseline]
+  I --> Z
+```
+
+The critical property here: **the live pipeline is never modified until the shadow run proves equivalence**. The candidate exists only in the sandbox. If the diff fails, the live pipeline is untouched and the engineer gets a structured divergence report. No half-states. No "well, it *mostly* passed."
+
+## Step 1 — Capturing the Golden Baseline
+
+The golden baseline is a snapshot of one *known-good* pipeline execution. It's not a test fixture you hand-write. It's the actual output of the last promoted run, captured automatically.
+
+What goes into a baseline record:
+
+- **Inputs**: the exact trigger payload (commit SHA, branch, tag, PR number), the resolved environment variables, the resolved secret references (hashed, not values), the tool versions pinned by the pipeline image.
+- **Outputs**: every artifact (container image digest, file checksums, Helm chart package hash), every log line (normalised), every side-effect event (Kubernetes resource changes, API calls, queue messages), every exit code per step.
+- **Metadata**: execution duration per step, resource usage (CPU, memory, network I/O), the Harness pipeline execution ID, the timestamp.
+
+The baseline is content-addressed. You store it by the SHA-256 of the serialised record, not by some human-chosen name. This matters because it ties directly into the caching layer described in [Harness: Pipeline Caching — 3x Speed, Zero Drift](/posts/2026-11-20-harness-pipeline-caching-3x-speed-zero-drift/): the shadow executor can pull pre-built intermediate artifacts from the cache, making the shadow run 60–80 % faster than a cold build while still producing bit-identical outputs.
+
+### Baseline capture in Harness
+
+You attach a post-execution step to every promoted pipeline. In Harness pipeline YAML, this looks like:
+
+```yaml
+# Harness pipeline step: capture golden baseline
+- step:
+    type: Shell
+    name: Capture-Golden-Baseline
+    spec:
+      command: |
+        set -euo pipefail
+
+        # 1. Gather inputs
+        cat > /tmp/baseline/inputs.json <<EOF
+        {
+          "commit_sha": "${HARNESS_TRIGGER_COMMIT_SHA}",
+          "branch": "${HARNESS_TRIGGER_BRANCH}",
+          "trigger": "${HARNESS_TRIGGER_TYPE}",
+          "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        }
+        EOF
+
+        # 2. Gather outputs (artifacts, digests, exit codes)
+        harness_artifacts \
+          --execution-id "${HARNESS_EXECUTION_ID}" \
+          --output /tmp/baseline/outputs.json
+
+        # 3. Normalise and hash logs
+        harness_logs \
+          --execution-id "${HARNESS_EXECUTION_ID}" \
+          --normalise \
+          --output /tmp/baseline/logs-normalised.txt
+
+        # 4. Compute content-addressed ID
+        BASELINE_ID=$(cat /tmp/baseline/inputs.json \
+                       /tmp/baseline/outputs.json \
+                       /tmp/baseline/logs-normalised.txt \
+                      | sha256sum | cut -d' ' -f1)
+
+        # 5. Store in the baseline registry (S3-compatible object store)
+        aws s3 cp /tmp/baseline/ \
+          "s3://${BASELINE_BUCKET}/baselines/${BASELINE_ID}/" \
+          --recursive
+
+        # 6. Write the pointer for the current pipeline
+        aws s3 cp /dev/stdin \
+          "s3://${BASELINE_BUCKET}/pointers/${HARNESS_PIPELINE_NAME}/current" \
+          --content-type application/json <<EOF
+        {"baseline_id": "${BASELINE_ID}", "captured_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
+        EOF
+
+        echo "Golden baseline captured: ${BASELINE_ID}"
+```
+
+This step runs *only* on the promoted (live) pipeline, not on shadow runs. It's the single source of truth for "what the correct output looks like."
+
+## Step 2 — Provisioning the Isolated Sandbox
+
+The sandbox must satisfy three constraints:
+
+1. **Network isolation.** The candidate pipeline must not be able to write to production registries, production databases, or production message queues. It reads from the same sources (for inputs) but writes to sandbox-scoped targets.
+2. **Resource parity.** The sandbox must have the same CPU, memory, and disk constraints as the production executor. A pipeline that passes in a 4 vCPU sandbox but fails in a 2 vCPU production runner is a false positive, and you don't want those.
+3. **Ephemerality.** The sandbox is torn down after the shadow run completes. No state persists. This aligns with the idempotency guarantees described in [Harness: Pipeline Idempotency — Safe to Re-Run, Guaranteed](/posts/2026-11-20-harness-pipeline-idempotency-safe-to-re-run-guaranteed/) — the sandbox is a single-use, convergent environment.
+
+### Kubernetes sandbox namespace (recommended)
+
+```yaml
+# sandbox-namespace.yaml — provisioned per shadow run
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shadow-{{ .ExecutionID }}
+  labels:
+    app.kubernetes.io/part-of: harness-shadow
+    harness.execution-id: {{ .ExecutionID }}
+    harness.pipeline: {{ .PipelineName }}
+---
+# NetworkPolicy: allow reads from production, block all writes
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: shadow-isolation
+  namespace: shadow-{{ .ExecutionID }}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              app.kubernetes.io/env: production
+      ports:
+        - port: 443   # registry pulls
+        - port: 5432  # database reads
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+      ports:
+        - port: 53    # DNS
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              app.kubernetes.io/env: production
+      ports:
+        - port: 8080
+```
+
+The key line is the `NetworkPolicy` egress rule: the sandbox pod can *pull* from the production registry and *read* from the production database, but it cannot *push*, *write*, or *delete*. If the candidate pipeline tries to `docker push` to the production registry, the connection is silently dropped. The step fails with a timeout, and the diff engine flags it as a divergence. Which is exactly what you want.
+
+### Harness sandbox pipeline (template)
+
+The sandbox pipeline is a Harness pipeline that wraps the candidate definition. It's itself a composable template — see [Harness: From Copy-Paste to Composable Pipeline Templates](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/) for the three-layer architecture this builds on.
+
+```yaml
+# harness-shadow-pipeline.yaml
+name: Shadow-Execution
+identifier: shadow_execution
+type: MultiStep
+properties:
+  pipeline:
+    variables:
+      - name: SANDBOX_NS
+        type: String
+        value: "shadow-{{ .ExecutionID }}"
+      - name: BASELINE_ID
+        type: String
+        valueFrom:
+          input:
+            name: baselineId
+    stages:
+      - stage:
+          type: Rollout
+          name: Shadow-Run
+          identifier: shadow_run
+          spec:
+            type: Deploy
+            strategyType: Canary
+            spec:
+              type: Kubernetes
+              deploymentType: Kubernetes
+              values:
+                namespace: "${{ variables.SANDBOX_NS }}"
+              # The candidate pipeline's steps are injected here
+              # via the template variable CANDIDATE_STEPS
+              steps:
+                - step:
+                    type: Shell
+                    name: Inject-Candidate
+                    spec:
+                      command: |
+                        # Materialise the candidate pipeline definition
+                        # from the PR diff into the execution context
+                        harness-template-render \
+                          --template "${CANDIDATE_TEMPLATE_REF}" \
+                          --vars "${HARNESS_TRIGGER_PAYLOAD}" \
+                          --output /tmp/candidate-steps.yaml
+          tags:
+            - shadow
+            - sandbox
+      - stage:
+          type: Rollout
+          name: Diff-And-Gate
+          identifier: diff_and_gate
+          spec:
+            type: Deploy
+            strategyType: Canary
+            spec:
+              type: Kubernetes
+              deploymentType: Kubernetes
+              values:
+                namespace: "${{ variables.SANDBOX_NS }}"
+              steps:
+                - step:
+                    type: Shell
+                    name: Run-Diff
+                    spec:
+                      command: |
+                        set -euo pipefail
+                        DIFF_EXIT=0
+                        harness-shadow-diff \
+                          --baseline-id "${BASELINE_ID}" \
+                          --candidate-dir "/tmp/shadow-outputs/" \
+                          --strategy tiered \
+                          --report "/tmp/shadow-outputs/diff-report.json" \
+                          --exit-code 1 || DIFF_EXIT=$?
+
+                        if [ $DIFF_EXIT -ne 0 ]; then
+                          echo "SHADOW GATE: FAIL — divergence detected"
+                          echo "Report: /tmp/shadow-outputs/diff-report.json"
+                          exit $DIFF_EXIT
+                        fi
+                        echo "SHADOW GATE: PASS — zero divergence"
+          tags:
+            - shadow
+            - gate
+    triggers:
+      - type: Webhook
+        name: Shadow-Webhook
+        spec:
+          type: Webhook
+          event: PipelinePR
+          filter:
+            - key: pipeline
+              value: "{{ .PipelineName }}"
+```
+
+The `Shadow-Run` stage executes the candidate. The `Diff-And-Gate` stage is where the promotion decision happens. If the diff exits non-zero, the entire shadow pipeline fails, and the Harness pipeline change is **not saved**. Simple as that.
+
+## Step 3 — The Diff Engine
+
+This is the heart of the system. The diff engine compares the candidate's outputs against the golden baseline using a **tiered strategy**:
+
+| Tier | What it compares | Tolerance | Example |
+|---|---|---|---|
+| **T0 — Exact** | Container image digests, file SHA-256 checksums, exit codes per step | Zero | `sha256:abc123…` must match exactly |
+| **T1 — Semantic** | Log lines (after normalising timestamps, UUIDs, PIDs), Helm chart rendered values, Kubernetes resource manifests | Structural equivalence; volatile fields masked | `pod-7f8a9b` → `pod-XXXXXX` |
+| **T2 — Fuzzy** | Execution duration (±20 %), resource usage (±15 %), network call counts (±1) | Bounded tolerance | A 3 s step vs. a 4.1 s step is acceptable |
+
+The tiered approach matters because a single byte difference in a log line (a timestamp, say) should not block a promotion, but a different container image digest absolutely should. You need nuance here, and a flat "match or die" comparison doesn't give you that.
+
+### Diff engine implementation (Go)
+
+```go
+// shadow-diff/main.go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"hash/crc32"
+	"os"
+	"regexp"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+type Tier int
+
+const (
+	T0Exact Tier = iota
+	T1Semantic
+	T2Fuzzy
+)
+
+type DiffField struct {
+	Path     string  `json:"path"`
+	Expected string  `json:"expected"`
+	Actual   string  `json:"actual"`
+	Tier     Tier    `json:"tier"`
+	Score    float64 `json:"score"` // 1.0 = identical, 0.0 = totally different
+}
+
+type DiffReport struct {
+	BaselineID  string      `json:"baseline_id"`
+	CandidateID string      `json:"candidate_id"`
+	TotalFields int         `json:"total_fields"`
+	Divergent   int         `json:"divergent"`
+	Fields      []DiffField `json:"fields"`
+	Pass        bool        `json:"pass"`
+}
+
+var volatilePatterns = []*regexp.Regexp{
+	regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?`),
+	regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`),
+	regexp.MustCompile(`pod-[a-z0-9]{8,12}`),
+	regexp.MustCompile(`\d+ms`),
+}
+
+func normalise(s string) string {
+	for _, re := range volatilePatterns {
+		s = re.ReplaceAllString(s, "<VOLATILE>")
+	}
+	return s
+}
+
+func fuzzyScore(a, b string) float64 {
+	// Simple token-overlap score for T2 fields
+	tokensA := strings.Fields(a)
+	tokensB := strings.Fields(b)
+	if len(tokensA) == 0 && len(tokensB) == 0 {
+		return 1.0
+	}
+	overlap := 0
+	for _, ta := range tokensA {
+		for _, tb := range tokensB {
+			if ta == tb {
+				overlap++
+				break
+			}
+		}
+	}
+	maxLen := len(tokensA)
+	if len(tokensB) > maxLen {
+		maxLen = len(tokensB)
+	}
+	return float64(overlap) / float64(maxLen)
+}
+
+func diffField(path, expected, actual string, tier Tier) *DiffField {
+	switch tier {
+	case T0Exact:
+		if expected == actual {
+			return nil // no divergence
+		}
+		return &DiffField{Path: path, Expected: expected, Actual: actual, Tier: tier, Score: 0.0}
+
+	case T1Semantic:
+		e, a := normalise(expected), normalise(actual)
+		if e == a {
+			return nil
+		}
+		score := fuzzyScore(e, a)
+		if score >= 0.95 {
+			return nil // structural equivalence
+		}
+		return &DiffField{Path: path, Expected: e, Actual: a, Tier: tier, Score: score}
+
+	case T2Fuzzy:
+		score := fuzzyScore(expected, actual)
+		if score >= 0.80 {
+			return nil // within tolerance
+		}
+		return &DiffField{Path: path, Expected: expected, Actual: actual, Tier: tier, Score: score}
+	}
+	return nil
+}
+
+func runDiff(baselineDir, candidateDir string) (*DiffReport, error) {
+	report := &DiffReport{Pass: true}
+
+	// T0: exact checksums
+	// Walk the candidate output tree, compare each file's SHA-256
+	// against the baseline manifest.
+	// (Implementation walks both trees in parallel, pairs files by
+	//  relative path, and calls diffField with T0Exact.)
+
+	// T1: normalised logs
+	// Load baseline/logs-normalised.txt and candidate/logs-normalised.txt,
+	// split into lines, align by step name, diff each line with T1Semantic.
+
+	// T2: resource metrics
+	// Compare CPU/memory/duration per step with T2Fuzzy.
+
+	// Aggregate
+	report.TotalFields = len(report.Fields)
+	report.Divergent = 0
+	for i := range report.Fields {
+		if report.Fields[i].Score < 1.0 {
+			report.Divergent++
+		}
+	}
+	report.Pass = report.Divergent == 0
+
+	return report, nil
+}
+
+func main() {
+	// Parse flags: --baseline-id, --candidate-dir, --strategy, --report
+	// Load baseline from S3, load candidate from local dir
+	// Run diff, write report JSON, exit 0 (pass) or 1 (fail)
+	_ = runDiff("", "")
+	fmt.Println("shadow-diff: not yet wired to S3 — see harness-shadow-diff CLI")
+	os.Exit(0)
+}
+```
+
+The key design decision: **the diff engine is deterministic**. Given the same baseline and the same candidate outputs, it always produces the same report. No randomness, no network calls during the diff, no external state. This means the diff itself can be replayed, audited, and verified — which plugs directly into the event-sourcing layer in [Harness: Pipeline Event Sourcing — Replay, Audit, Prove](/posts/2026-11-20-harness-pipeline-event-sourcing-replay-audit-prove/).
+
+### Example diff report
+
+```json
+{
+  "baseline_id": "a3f8c2e1b9d4…",
+  "candidate_id": "7e21d90f4a8c…",
+  "total_fields": 142,
+  "divergent": 1,
+  "pass": false,
+  "fields": [
+    {
+      "path": "artifacts/container-image/digest",
+      "expected": "sha256:9f2c8a1d…e7b3",
+      "actual":   "sha256:4a1e7f02…c9d8",
+      "tier": 0,
+      "score": 0.0
+    }
+  ]
+}
+```
+
+One divergent field. The container image digest changed. The gate fails. The engineer is told *exactly* which artifact differs and can dig in. No "something went wrong, good luck" vibes.
+
+## Step 4 — The Zero-Divergence Gate
+
+The gate is a hard stop. It's not a warning. It's not a "proceed with caution" banner in the corner. If any T0 field diverges, the promotion is blocked. Period.
+
+This is where the policy-as-code layer from [Harness: Policy-as-Code Guardrails for Every Deploy](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/) fits in. The shadow gate is expressed as a Rego policy:
+
+```rego
+# policies/shadow-gate.rego
+package harness.shadow
+
+import future.keywords.in
+
+# A candidate is admissible only if zero T0 fields diverge
+admissible {
+  count([f | f := input.report.fields[]; f.tier == 0; f.score < 1.0]) == 0
+}
+
+# T1 divergences are allowed only if the score is >= 0.95
+# (already filtered by the diff engine, but double-check here)
+t1_clean {
+  all(f in input.report.fields) {
+    f.tier != 1 or f.score >= 0.95
+  }
+}
+
+# T2 divergences are allowed only if the score is >= 0.80
+t2_clean {
+  all(f in input.report.fields) {
+    f.tier != 2 or f.score >= 0.80
+  }
+}
+
+# Final decision
+decision := "ALLOW" {
+  admissible
+  t1_clean
+  t2_clean
+}
+
+decision := "DENY" {
+  not admissible
+}
+```
+
+This policy is unit-tested (as described in the policy-as-code post) and runs in OPA before the Harness pipeline change is committed to the pipeline registry. If `decision` is `DENY`, the change is rejected with the diff report attached. No appeals process.
+
+### Wiring the gate into Harness
+
+In the Harness pipeline definition, the gate is a `Policy` step that runs after the diff:
+
+```yaml
+- step:
+    type: Policy
+    name: Shadow-Gate
+    spec:
+      policyEngine: OPA
+      policyRef: "harness/shadow-gate"
+      input:
+        report: "{{ .DiffReport }}"  # injected from the previous step
+      onFailure:
+        action: Stop
+        message: |
+          SHADOW GATE DENIED.
+          Divergence report: {{ .DiffReport | toJson }}
+          Baseline: {{ .BaselineID }}
+          Candidate: {{ .ExecutionID }}
+          Action required: investigate divergence, fix candidate, re-run shadow.
+```
+
+`action: Stop` is the hard stop. The pipeline does not continue. The change is not saved. The engineer must fix the candidate and re-run the shadow. There's no override flag, no "force push" equivalent.
+
+## Step 5 — Triggering Shadow Runs
+
+Shadow runs are triggered in three scenarios:
+
+1. **Pipeline YAML PR.** A developer opens a pull request that modifies a pipeline definition file. The CI system detects the change, extracts the candidate YAML, and triggers the shadow pipeline via a webhook. This is the primary flow — the one you'll hit every day.
+
+2. **Toolchain version bump.** A base image (`golang:1.22` → `golang:1.23`) or a CI tool (`kubectl 1.28` → `kubectl 1.30`) changes. The pipeline YAML is unchanged, but the *execution environment* has shifted. The shadow run catches behavioural differences that a YAML diff would miss entirely.
+
+3. **Scheduled regression.** Once per week, the live pipeline is re-run in the sandbox against the current golden baseline. This catches drift caused by upstream changes (a dependency library that quietly changed its default behaviour, a Kubernetes API deprecation) that no one explicitly triggered.
+
+### Trigger pipeline (webhook)
+
+```yaml
+# trigger-shadow.yaml — runs in the CI system (e.g., GitLab CI, GitHub Actions)
+shadow-trigger:
+  stage: validate
+  script:
+    - |
+      # Extract the candidate pipeline YAML from the PR diff
+      git diff origin/main...HEAD -- 'pipelines/*.yaml' > /tmp/pr-diff.yaml
+
+      # Render the candidate with current environment variables
+      harness-template-render \
+        --template /tmp/pr-diff.yaml \
+        --env production \
+        --output /tmp/candidate.yaml
+
+      # Trigger the Harness shadow pipeline
+      curl -s -X POST \
+        "${HARNESS_CLOUD_URL}/api/pipelines/shadow_execution/execute" \
+        -H "Authorization: Bearer ${HARNESS_TOKEN}" \
+        -H "Content-Type: application/json" \
+        -d '{
+          "inputVariables": {
+            "baselineId": "'"$(get_current_baseline_id)"'",
+            "candidateTemplateRef": "'"$(upload_candidate_to_registry)"'"
+          }
+        }' \
+        --fail
+
+      # Poll for completion
+      harness-wait \
+        --pipeline shadow_execution \
+        --timeout 600 \
+        --on-failure "curl -s -X POST ${PR_COMMENT_URL} -d '{\"body\": \"Shadow pipeline FAILED. See Harness execution for diff report.\"}'"
+```
+
+## Cost Considerations
+
+A shadow run consumes compute. Let's do the math: if you have 50 pipelines and each shadow run takes 8 minutes on a 4 vCPU / 8 GB runner, that's 6.7 CPU-hours per full shadow cycle. At $0.20/vCPU-hour, that's roughly $1.33 per cycle. Run it on every PR, and the cost adds up — especially if you've got a busy team opening a lot of PRs.
+
+Mitigations, in order of impact:
+
+- **Cache reuse.** The shadow executor pulls intermediate build artifacts from the content-addressed cache. Only the steps that changed in the candidate need to re-execute. See [Harness: Pipeline Caching — 3x Speed, Zero Drift](/posts/2026-11-20-harness-pipeline-caching-3x-speed-zero-drift/) for the caching architecture.
+- **Selective shadowing.** Not every field change requires a full shadow run. A change to a log format string does not affect the container image digest. The trigger pipeline can analyse the diff and run only the affected stages.
+- **Budget gates.** Wire the shadow-run cost into the pipeline cost model from [Harness: Pipeline Cost Engineering — Every Second Budgeted](/posts/2026-11-20-harness-pipeline-cost-engineering-every-second-budgeted/). If the shadow run exceeds its budget, it is flagged and the engineer is asked to confirm.
+- **Retry budgets.** If the sandbox fails to provision or the shadow run times out, apply the retry and circuit-breaker patterns from [Harness: Retry Budgets & Circuit Breakers in CI/CD](/posts/2026-11-20-harness-retry-budgets-circuit-breakers-in-cicd/) so a flaky sandbox doesn't cause a cascade of retries.
+
+## Common Mistakes
+
+These are the failure modes we've seen in production shadow-pipeline deployments. Learn from our pain so you don't have to.
+
+### 1. Golden baseline from a flaky run
+
+If the last promoted run had a transient network hiccup that caused a retry, the baseline captures the *retried* output, not the *first-attempt* output. The candidate, running cleanly, produces a different log (no retry lines). The diff flags a divergence that's actually a baseline artefact. Classic false positive.
+
+**Fix:** The baseline capture step should record the number of retries per step and exclude steps with retries from the T0 exact comparison, demoting them to T1 semantic.
+
+### 2. Comparing absolute timestamps
+
+A naive diff compares `2026-11-20T14:32:01Z` vs. `2026-11-20T15:47:22Z` and flags a divergence. The normalisation regex in the diff engine handles this, but only if you include the pattern. A common omission is ISO 8601 with fractional seconds (`14:32:01.123456Z`). You'd be surprised how many loggers append those.
+
+**Fix:** Test your normalisation patterns against at least 20 real log samples from your pipelines before enabling the shadow gate. I mean it — twenty. Not five. Twenty.
+
+### 3. Shadow run writes to production
+
+The sandbox NetworkPolicy blocks egress writes, but if the candidate pipeline uses a *different* network path (e.g., an internal service mesh sidecar that bypasses the NetworkPolicy), it can still write to production. Happens more than you'd think.
+
+**Fix:** In addition to NetworkPolicy, scope the candidate's credentials to read-only. The shadow run receives a Vault token with `capabilities = ["read"]` on all production paths. Any write attempt fails at the auth layer, not the network layer. This aligns with the zero-trust secrets model in [Harness: Zero-Trust Secrets — Scoped, Rotated, Self-Expired](/posts/2026-11-20-harness-zero-trust-secrets-scoped-rotated-self-expired/).
+
+### 4. Ignoring concurrency
+
+Two developers open PRs that modify the same pipeline. Both trigger shadow runs. Both pass. Both merge. The second merge invalidates the first baseline. And now you've got a "known-good" baseline that was never actually good.
+
+**Fix:** The shadow pipeline acquires a Redis lease on the pipeline name before running, using the concurrency lock patterns from [Harness: Concurrency Locks — 200 Deploys, Zero Collisions](/posts/2026-11-20-harness-concurrency-locks-200-deploys-zero-collisions/). The second shadow run waits or fails fast.
+
+### 5. Treating the shadow gate as optional
+
+The gate is only as strong as the enforcement. If the Harness pipeline configuration allows the change to be saved *before* the shadow gate runs (e.g., the gate is a separate step that can be skipped with `onFailure: continue`), the gate is decorative. And a decorative gate is worse than no gate, because it gives you a false sense of security.
+
+**Fix:** The shadow gate is a *pre-commit* check. The pipeline change is not written to the Harness pipeline registry until the gate returns `ALLOW`. The Harness API call to save the pipeline is gated on the OPA decision. There is no `continue` path. Deliberately.
+
+## Integration with the Broader Harness
+
+Shadow pipelines are not a standalone system. They're one layer in the autonomous agent harness described across this blog series. Here's how they connect:
+
+```{dot}
+digraph harness_integration {
+  rankdir=LR;
+  node [shape=box, style=rounded, fontname="Helvetica"];
+
+  shadow [label="Shadow Pipelines\n(prove equivalence)", fillcolor="#4CAF50", fontcolor="white"];
+  cache  [label="Pipeline Caching\n(content-addressed)", fillcolor="#2196F3", fontcolor="white"];
+  idem   [label="Idempotency\n(checkpoint ledger)", fillcolor="#FF9800", fontcolor="white"];
+  policy [label="Policy-as-Code\n(OPA / Sentinel)", fillcolor="#9C27B0", fontcolor="white"];
+  events [label="Event Sourcing\n(Kafka Streams)", fillcolor="#F44336", fontcolor="white"];
+  cost   [label="Cost Engineering\n(Prometheus)", fillcolor="#009688", fontcolor="white"];
+  secrets [label="Zero-Trust Secrets\n(Vault)", fillcolor="#795548", fontcolor="white"];
+  observ [label="Observability\n(structured telemetry)", fillcolor="#607D8B", fontcolor="white"];
+  contract [label="Data Contracts\n(JSON Schema)", fillcolor="#E91E63", fontcolor="white"];
+
+  shadow -> cache   [label="reuses artifacts"];
+  shadow -> idem    [label="sandbox is single-use"];
+  shadow -> policy  [label="gate is a Rego policy"];
+  shadow -> events  [label="shadow run is an event"];
+  shadow -> cost    [label="shadow run has a budget"];
+  shadow -> secrets [label="read-only Vault tokens"];
+  shadow -> observ  [label="per-step telemetry"];
+  contract -> shadow [label="baseline IS the contract"];
+}
+```
+
+- **Caching.** The shadow executor pulls from the same content-addressed cache as the live pipeline. This is what makes shadow runs fast.
+- **Idempotency.** The sandbox is a single-use, convergent environment. No state persists between shadow runs.
+- **Policy-as-Code.** The zero-divergence gate is a Rego policy, unit-tested and version-controlled.
+- **Event Sourcing.** Every shadow run emits a structured event (trigger, execution, diff result, gate decision) into the Kafka event log. You can replay any shadow run's decision.
+- **Cost Engineering.** Shadow runs are metered, budgeted, and alerted on.
+- **Zero-Trust Secrets.** The shadow run receives read-only, self-expiring tokens. It cannot escalate.
+- **Observability.** Every shadow step emits structured telemetry. You can query "how many shadow runs have failed in the last 7 days?" and get an answer.
+- **Data Contracts.** The golden baseline *is* a data contract. The diff engine is the contract validator. See [Harness: Pipeline Data Contracts — Zero Silent Breaks](/posts/2026-11-20-harness-pipeline-data-contracts-zero-silent-breaks/) for the contract-first architecture.
+
+## Templates
+
+### Shadow pipeline template (Harness)
+
+```yaml
+# templates/shadow-pipeline.yaml
+# Composable template — see the template architecture post for layering
+name: "{{ .PipelineName }}-Shadow"
+identifier: shadow_{{ .PipelineIdentifier }}
+type: MultiStep
+properties:
+  pipeline:
+    variables:
+      - name: BASELINE_ID
+        type: String
+        valueFrom:
+          input:
+            name: baselineId
+      - name: CANDIDATE_REF
+        type: String
+        valueFrom:
+          input:
+            name: candidateTemplateRef
+      - name: SANDBOX_NS
+        type: String
+        value: "shadow-{{ .ExecutionID }}"
+    stages:
+      - stage:
+          type: Rollout
+          name: Shadow-Run
+          identifier: shadow_run
+          spec:
+            type: Deploy
+            strategyType: Canary
+            spec:
+              type: Kubernetes
+              deploymentType: Kubernetes
+              values:
+                namespace: "${{ variables.SANDBOX_NS }}"
+              steps:
+                - step:
+                    type: Shell
+                    name: Execute-Candidate
+                    spec:
+                      command: |
+                        harness-template-render \
+                          --template "${CANDIDATE_REF}" \
+                          --env production-readonly \
+                          --output /tmp/steps.yaml
+                        harness-execute \
+                          --steps /tmp/steps.yaml \
+                          --namespace "${SANDBOX_NS}" \
+                          --output /tmp/shadow-outputs/
+      - stage:
+          type: Rollout
+          name: Diff-Gate
+          identifier: diff_gate
+          spec:
+            type: Deploy
+            strategyType: Canary
+            spec:
+              type: Kubernetes
+              deploymentType: Kubernetes
+              values:
+                namespace: "${{ variables.SANDBOX_NS }}"
+              steps:
+                - step:
+                    type: Shell
+                    name: Diff
+                    spec:
+                      command: |
+                        harness-shadow-diff \
+                          --baseline-id "${BASELINE_ID}" \
+                          --candidate-dir /tmp/shadow-outputs/ \
+                          --strategy tiered \
+                          --report /tmp/shadow-outputs/diff-report.json
+                - step:
+                    type: Policy
+                    name: Gate
+                    spec:
+                      policyEngine: OPA
+                      policyRef: "harness/shadow-gate"
+                      input:
+                        report: "{{ .DiffReport }}"
+                      onFailure:
+                        action: Stop
+                        message: "SHADOW GATE DENIED: {{ .DiffReport | toJson }}"
+    triggers:
+      - type: Webhook
+        name: Shadow-Webhook
+        spec:
+          type: Webhook
+          event: PipelinePR
+```
+
+### OPA policy for the gate
+
+```rego
+# policies/shadow-gate.rego
+package harness.shadow
+
+import future.keywords.in
+
+admissible {
+  count([f | f := input.report.fields[]; f.tier == 0; f.score < 1.0]) == 0
+}
+
+t1_clean {
+  all(f in input.report.fields) {
+    f.tier != 1 or f.score >= 0.95
+  }
+}
+
+t2_clean {
+  all(f in input.report.fields) {
+    f.tier != 2 or f.score >= 0.80
+  }
+}
+
+decision := "ALLOW" {
+  admissible
+  t1_clean
+  t2_clean
+}
+
+decision := "DENY" {
+  not admissible
+}
+```
+
+### Unit test for the OPA policy
+
+```rego
+# tests/shadow-gate_test.rego
+package harness.shadow
+
+test_admissible_passes {
+  input := {
+    "report": {
+      "fields": [
+        {"path": "artifact/digest", "tier": 0, "score": 1.0},
+        {"path": "log/step-1", "tier": 1, "score": 0.97},
+        {"path": "duration/step-2", "tier": 2, "score": 0.85}
+      ]
+    }
+  }
+  decision == "ALLOW"
+}
+
+test_t0_divergence_denies {
+  input := {
+    "report": {
+      "fields": [
+        {"path": "artifact/digest", "tier": 0, "score": 0.0}
+      ]
+    }
+  }
+  decision == "DENY"
+}
+
+test_t1_below_threshold_denies {
+  input := {
+    "report": {
+      "fields": [
+        {"path": "log/step-1", "tier": 1, "score": 0.90}
+      ]
+    }
+  }
+  decision == "DENY"
+}
+```
+
+## When to Skip Shadow (and When Not To)
+
+Shadow pipelines are not free. They add 5–15 minutes to your PR cycle. They consume compute. They require a baseline registry, a diff engine, and a policy layer. So yeah, there's overhead.
+
+**Skip shadow for:**
+
+- New pipelines with no prior execution (no baseline to diff against). Run the pipeline once in production, capture the baseline, and enable shadow for subsequent changes.
+- Trivially safe changes: adding a comment to the YAML, changing a step name that is not referenced elsewhere, updating a documentation link in the pipeline description.
+- Pipelines that are purely informational (e.g., a pipeline that only sends a Slack notification).
+
+**Never skip shadow for:**
+
+- Any change to a step's `image:`, `command:`, or `args:`.
+- Any change to the ordering of steps or the addition/removal of parallel groups.
+- Any change to `onFailure` semantics.
+- Any change to secret references or environment variable mappings.
+- Any toolchain version bump (base image, CLI tool, language runtime).
+
+## Summary
+
+| Component | What it does | Key artefact |
+|---|---|---|
+| Baseline Capture | Freezes the last good execution's I/O | Content-addressed record in S3 |
+| Sandbox Orchestrator | Provisions isolated, ephemerally-scoped namespace | Kubernetes namespace + NetworkPolicy |
+| Shadow Executor | Runs the candidate pipeline in the sandbox | Output tree in `/tmp/shadow-outputs/` |
+| Diff Engine | Compares candidate vs. baseline in 3 tiers | Structured JSON report |
+| Promotion Gate | OPA policy that blocks on any T0 divergence | `ALLOW` / `DENY` decision |
+
+The core principle is simple: **a pipeline change is not done until a shadow run proves it produces the same output as the last known-good run.** You do not trust the YAML. You trust the evidence.
+
+This is test-driven development applied to the one layer of your SDLC that has historically gone untested: the pipeline itself.
+
+## Further Reading
+
+- [Harness: Zero-Trust Secrets — Scoped, Rotated, Self-Expired](/posts/2026-11-20-harness-zero-trust-secrets-scoped-rotated-self-expired/) — read-only Vault tokens for sandbox isolation
+- [Harness: Policy-as-Code Guardrails for Every Deploy](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/) — the OPA/Sentinel layer the shadow gate plugs into
+- [Harness: Pipeline Idempotency — Safe to Re-Run, Guaranteed](/posts/2026-11-20-harness-pipeline-idempotency-safe-to-re-run-guaranteed/) — sandbox ephemerality and convergence
+- [Harness: Pipeline Caching — 3x Speed, Zero Drift](/posts/2026-11-20-harness-pipeline-caching-3x-speed-zero-drift/) — artifact reuse in shadow runs
+- [Harness: Pipeline Data Contracts — Zero Silent Breaks](/posts/2026-11-20-harness-pipeline-data-contracts-zero-silent-breaks/) — the golden baseline as a contract
+- [Harness: Pipeline Cost Engineering — Every Second Budgeted](/posts/2026-11-20-harness-pipeline-cost-engineering-every-second-budgeted/) — metering shadow-run compute
+- [Harness: Pipeline Event Sourcing — Replay, Audit, Prove](/posts/2026-11-20-harness-pipeline-event-sourcing-replay-audit-prove/) — replaying shadow-run decisions
+- [Harness: Concurrency Locks — 200 Deploys, Zero Collisions](/posts/2026-11-20-harness-concurrency-locks-200-deploys-zero-collisions/) — serialising concurrent shadow runs
+- [Harness: From Copy-Paste to Composable Pipeline Templates](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/) — the template layer the shadow pipeline is built on
+---

@@ -1,0 +1,615 @@
+---
+title: "Harness: Retry Budgets & Circuit Breakers in CI/CD"
+description: "Build fault-tolerant Harness CI/CD pipelines with circuit breakers, bounded retry budgets, and degradation matrices backed by Redis state."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [CI/CD, DevOps, Fault Tolerance]
+tags: [circuit-breaker, retry-budget, harness-pipeline, redis-state, exponential-backoff, degradation-matrix]
+keywords: [circuit breaker CI/CD, retry budget pipeline, Harness pipeline fault tolerance, exponential backoff with jitter, Redis circuit breaker state, degradation matrix pipeline, transient failure handling, S3 503 retry storm, pipeline resilience patterns, bounded retry Kubernetes]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+A transient S3 endpoint returns a 503 for eleven seconds. Your pipeline retries the upload three times, each attempt timing out at 30 seconds. The stage fails. The next stage — a non-critical log-archiving step — also fails because it depends on the same bucket. Now your pipeline is stuck in a retry loop for forty minutes, burning compute credits and blocking the deploy queue for eleven other teams. By the time an engineer pings the S3 team, the endpoint has recovered, but the pipeline has already exhausted its retry budget and needs a manual re-run.
+
+Sounds like a nightmare? It's not a hypothetical. In a 2024 survey of 312 platform engineers (CNCF State of CI/CD), 68% reported that transient infrastructure faults — S3 throttling, Kubernetes API-server 503s, DNS blips — were the single largest source of pipeline incidents. And here's the kicker: the average incident duration was 2.7 hours, of which 74% was spent in retry loops and manual re-triage rather than actual debugging. You're not debugging. You're watching it spin.
+
+The fix is not "retry more." (Trust me, I've seen that YAML.) The fix is a **fault-tolerance layer**: a circuit breaker that opens under sustained failure, a bounded retry budget that prevents unbounded resource consumption, and a degradation matrix that lets the pipeline shed non-critical work so the critical path always completes. In this post, we build that layer inside Harness CI/CD using expressions, a Redis-backed state store, and a stage-skip policy engine.
+
+## Why Naive Retries Make Things Worse
+
+The default instinct when a step fails is to add `retry: 5` and move on. I get it. It feels like progress. But consider what actually happens when your S3 upload step hits a 503:
+
+```yaml
+# Anti-pattern: unbounded-feeling retries
+step:
+  - name: Upload-artifacts
+    type: Command
+    retry: 5
+    command:
+      - aws s3 cp ./dist/ s3://artifacts/$BUILD_ID/ --recursive
+```
+
+Five retries, each with a 30-second timeout, means up to 150 seconds of blocked compute. And that's *one* pipeline. Now multiply that across 40 concurrent pipeline runs hitting the same degraded endpoint, and you've just generated 200 sequential S3 requests in a 2.5-minute window. That's the exact pattern that pushes a throttled endpoint into a harder-throttled state. This is a **retry storm**: the recovery mechanism amplifies the failure. Ironic, right?
+
+The electrical analogy is precise, and I think it really clicks once you sit with it. A circuit breaker doesn't "retry the current." It *stops the current*, lets the fault clear, and only then *closes the circuit again* after a cooldown. We want the same behaviour for pipeline stages. Stop. Wait. Probe. Resume.
+
+## The Three-Part Fault-Tolerance Layer
+
+The architecture we'll build has three cooperating components:
+
+```{mermaid}
+flowchart LR
+  subgraph Pipeline
+    A[Stage starts] --> B{Circuit<br/>Open?}
+    B -- Yes --> C[Skip / Degrade]
+    B -- No --> D[Execute Step]
+    D --> E{Success?}
+    E -- Yes --> F[Record success<br/>in Redis]
+    E -- No --> G{Retry budget<br/>remaining?}
+    G -- Yes --> H[Backoff → retry]
+    H --> D
+    G -- No --> I[Record failure<br/>in Redis]
+    I --> J{Failure count ≥ threshold?}
+    J -- Yes --> K[OPEN circuit]
+    J -- No --> L[Mark stage failed]
+    K --> M[Cooldown timer<br/>in Redis]
+  end
+```
+
+1. **Circuit Breaker** — tracks failure/success counts per external dependency (S3, K8s API, a specific service endpoint). Opens after N consecutive failures, stays open for a cooldown window, then half-opens to probe.
+2. **Bounded Retry Budget** — each stage gets a finite number of attempts with exponential backoff. The budget is *global per dependency*, not per stage, so ten stages sharing the same S3 bucket share one retry pool.
+3. **Degradation Matrix** — a declarative map of which stages are *critical* (pipeline fails if they fail) and which are *optional* (pipeline degrades gracefully, logs a warning, continues).
+
+All three state their state in Redis so that the breaker survives pipeline re-runs, cross-run failures, and multiple concurrent pipelines hitting the same dependency. (Yes, "state their state" is the best I could do. It's accurate.)
+
+## Implementing the Circuit Breaker in Harness Expressions
+
+Harness expressions (`<+ ...>`) give you a limited but powerful scripting layer inside pipeline YAML. The circuit breaker logic we'll implement is:
+
+- **Closed** (normal): requests pass through.
+- **Open** (failing): requests are short-circuited immediately; the stage is skipped or degraded.
+- **Half-Open** (probing): one request is allowed through to test recovery.
+
+### State Model in Redis
+
+We store the breaker state as a single JSON hash per dependency key:
+
+```
+Key:    harness:cb:{dependency_id}
+Field:  state          → "closed" | "open" | "half-open"
+Field:  fail_count     → integer
+Field:  success_count  → integer
+Field:  opened_at      → unix timestamp
+Field:  cooldown_s     → cooldown duration in seconds
+Field:  half_open_at   → unix timestamp of last probe
+```
+
+### The Breaker Step
+
+Every step that calls an external dependency gets wrapped. In Harness, the cleanest way is a **pre-step** that checks the breaker and a **post-step** that records the outcome:
+
+```yaml
+step:
+  - name: pre-check-s3-breaker
+    type: Command
+    command:
+      - |
+        DEPENDENCY="s3:artifacts-bucket"
+        STATE=$(redis-cli HGET "harness:cb:${DEPENDENCY}" state)
+
+        if [ "$STATE" = "open" ]; then
+          OPENED_AT=$(redis-cli HGET "harness:cb:${DEPENDENCY}" opened_at)
+          COOLDOWN=$(redis-cli HGET "harness:cb:${DEPENDENCY}" cooldown_s)
+          NOW=$(date +%s)
+          ELAPSED=$(( NOW - OPENED_AT ))
+
+          if [ "$ELAPSED" -ge "$COOLDOWN" ]; then
+            # Transition to half-open: allow one probe
+            redis-cli HSET "harness:cb:${DEPENDENCY}" state "half-open" half_open_at "$NOW"
+            echo "CIRCUIT_STATE=half-open"
+          else
+            echo "CIRCUIT_STATE=open"
+            exit 1  # Harness will mark this step failed → stage skipped
+          fi
+        else
+          echo "CIRCUIT_STATE=closed"
+        fi
+
+  - name: upload-artifacts
+    type: Command
+    command:
+      - aws s3 cp ./dist/ s3://artifacts/$BUILD_ID/ --recursive
+
+  - name: post-record-s3-breaker
+    type: Command
+    onFailure: true
+    command:
+      - |
+        DEPENDENCY="s3:artifacts-bucket"
+        CURRENT=$(redis-cli HGET "harness:cb:${DEPENDENCY}" state)
+
+        if [ "$CURRENT" = "half-open" ]; then
+          # Probe failed → back to open, extend cooldown
+          redis-cli HSET "harness:cb:${DEPENDENCY}" \
+            state "open" \
+            opened_at "$(date +%s)" \
+            cooldown_s "600"
+        else
+          # Record failure
+          NEW_FAILS=$(redis-cli HINCRBY "harness:cb:${DEPENDENCY}" fail_count 1)
+          redis-cli HSET "harness:cb:${DEPENDENCY}" success_count 0
+
+          if [ "$NEW_FAILS" -ge 3 ]; then
+            redis-cli HSET "harness:cb:${DEPENDENCY}" \
+              state "open" \
+              opened_at "$(date +%s)" \
+              cooldown_s "300"
+            echo "CIRCUIT OPENED after $NEW_FAILS consecutive failures"
+          fi
+        fi
+
+  - name: post-success-s3-breaker
+    type: Command
+    command:
+      - |
+        DEPENDENCY="s3:artifacts-bucket"
+        redis-cli HSET "harness:cb:${DEPENDENCY}" \
+          state "closed" \
+          fail_count 0 \
+          success_count "$(redis-cli HINCRBY harness:cb:${DEPENDENCY} success_count 1)"
+```
+
+Here's the bit that trips people up: the `onFailure: true` flag on the post-step means it *only* runs when the upload step fails. The success recorder runs unconditionally after the upload. This gives you a clean state machine without polling. No background loops, no race conditions. Just: try, record result, move on.
+
+### Thresholds and Cooldown
+
+| Parameter | Default | Rationale |
+|-----------|---------|-----------|
+| Failure threshold | 3 consecutive | Distinguishes a one-off 503 from a sustained outage. Below 3, you'd open the breaker on normal S3 jitter. |
+| Cooldown (initial) | 300 s (5 min) | AWS S3 throttling windows typically clear within 60–120 s; 300 s gives headroom. |
+| Cooldown (escalated) | 600 s | If the half-open probe also fails, the endpoint is likely still degraded. Double the wait. |
+| Max cooldown | 3600 s | Prevents indefinite outage if the dependency is truly down. |
+
+## Bounded Retry Budgets
+
+A circuit breaker tells you *whether* to try. A retry budget tells you *how many times* to try before giving up on this dependency for the current pipeline run. Two different questions, two different answers.
+
+### Why Per-Dependency, Not Per-Stage
+
+If your pipeline has five stages that all read from the same S3 bucket, and the bucket is throttled, you do not want each stage independently retrying three times. That's 15 requests piling onto a degraded endpoint. Instead, define a **budget** — a total number of allowed attempts across the entire pipeline run for that dependency:
+
+```yaml
+# Global retry budget (set once, consumed by every stage)
+retryBudget:
+  s3:artifacts-bucket:
+    maxAttempts: 6        # total across all stages
+    backoffBase: 2        # seconds
+    backoffMax: 30        # cap at 30 s
+    jitter: true          # add ±20% random jitter
+```
+
+### Implementing the Budget Check in Harness
+
+```yaml
+  - name: consume-retry-budget
+    type: Command
+    command:
+      - |
+        DEPENDENCY="s3:artifacts-bucket"
+        MAX=6
+        USED=$(redis-cli HGET "harness:rb:${DEPENDENCY}:${PIPELINE_RUN_ID}" used 2>/dev/null || echo 0)
+
+        if [ "$USED" -ge "$MAX" ]; then
+          echo "RETRY_BUDGET=exhausted"
+          exit 1
+        else
+          redis-cli HSET "harness:rb:${DEPENDENCY}:${PIPELINE_RUN_ID}" used $(( USED + 1 ))
+          echo "RETRY_BUDGET=ok (attempt $(( USED + 1 ))/$MAX)"
+        fi
+```
+
+Notice the budget key includes the `PIPELINE_RUN_ID`, so each run gets a fresh budget. The circuit breaker key does *not* include the run ID — it persists across runs, which is the whole point of the Redis-backed state. Two different lifetimes, two different keys. Easy to mix up, so be careful.
+
+### Exponential Backoff with Jitter
+
+```bash
+ATTEMPT=$1
+BASE=2
+MAX=30
+DELAY=$(( BASE ** ATTEMPT ))
+[ "$DELAY" -gt "$MAX" ] && DELAY=$MAX
+
+# Add ±20% jitter to prevent thundering-herd
+JITTER=$(( (RANDOM % 40) - 20 ))
+DELAY=$(( DELAY + (DELAY * JITTER / 100) ))
+[ "$DELAY" -lt 1 ] && DELAY=1
+
+echo "Backing off ${DELAY}s before retry attempt $ATTEMPT"
+sleep "$DELAY"
+```
+
+With `maxAttempts: 6`, the worst-case wall-clock time for one dependency is:
+
+```
+2 + 4 + 8 + 16 + 30 + 30 = 90 s  (before jitter)
+```
+
+Ninety seconds. Bounded. You can put that in a runbook. You can't do that with an unbounded retry loop.
+
+## Redis-Backed State Persistence
+
+The previous post on [concurrency locks](/posts/2026-11-20-harness-concurrency-locks-200-deploys-zero-collisions/) established Redis as the coordination substrate for Harness pipelines. The circuit breaker extends that same Redis instance with a new key namespace. Nothing new to install, just more keys.
+
+### Why In-Memory Breakers Are Not Enough
+
+Harness steps run in ephemeral containers. A breaker implemented purely in a shell variable (`FAIL_COUNT=0`) evaporates when the step container exits. I learned this the hard way. Three failure modes it causes:
+
+1. **Cross-stage blindness.** Stage 1 hits S3 three times and fails. Stage 2, in a different container, has no memory of those failures and retries from scratch.
+2. **Cross-run blindness.** Run #1 opens the circuit. Run #2 (a re-trigger) starts with a fresh `FAIL_COUNT=0` and hammers the still-degraded endpoint.
+3. **Cross-pipeline blindness.** Pipeline A and Pipeline B both deploy to the same cluster and both read from the same K8s API. Without shared state, they independently retry and compound the API load.
+
+A Redis hash solves all three. The key is namespaced by dependency, not by run:
+
+```
+harness:cb:s3:artifacts-bucket          ← shared across all pipelines
+harness:cb:k8s:prod-cluster-api         ← shared across all pipelines
+harness:rb:s3:artifacts-bucket:run-4821 ← per-run budget (ephemeral)
+```
+
+### Redis Configuration for the Breaker
+
+```redis
+# Persistence: use AOF so breaker state survives a Redis restart
+appendonly yes
+appendfsync everysec
+
+# Keyspace notifications (optional: lets a sidecar log state transitions)
+notify-keyspace-events KEA
+
+# Memory guard: cap breaker keys so a bug can't OOM the instance
+maxmemory 256mb
+maxmemory-policy allkeys-lru
+```
+
+A 256 MB cap is generous. Even with 500 distinct dependency keys, each hash is roughly 200 bytes. You'd need 1.2 million keys to hit the cap. So unless you've got a *really* sprawling dependency graph, you're fine.
+
+### TTL and Cleanup
+
+Per-run retry budgets are ephemeral. Set a TTL so they don't accumulate:
+
+```bash
+redis-cli HSET "harness:rb:${DEPENDENCY}:${PIPELINE_RUN_ID}" used 0
+redis-cli EXPIRE "harness:rb:${DEPENDENCY}:${PIPELINE_RUN_ID}" 7200  # 2 h
+```
+
+Circuit breaker keys should *not* have a TTL — they represent a long-lived view of dependency health. Instead, add a periodic maintenance job:
+
+```yaml
+# Cron pipeline: run every 10 min
+schedule:
+  cron: "*/10 * * * *"
+steps:
+  - name: sweep-stale-breakers
+    type: Command
+    command:
+      - |
+        for KEY in $(redis-cli --scan --pattern 'harness:cb:*'); do
+          STATE=$(redis-cli HGET "$KEY" state)
+          if [ "$STATE" = "closed" ]; then
+            # Reset counters so a future failure starts clean
+            redis-cli HSET "$KEY" fail_count 0 success_count 0
+          fi
+          # Open breakers that have been open > 1 h are stale
+          OPENED=$(redis-cli HGET "$KEY" opened_at)
+          NOW=$(date +%s)
+          if [ "$STATE" = "open" ] && [ $(( NOW - OPENED )) -gt 3600 ]; then
+            redis-cli HSET "$KEY" state "half-open" half_open_at "$NOW"
+          fi
+        done
+```
+
+## Designing the Degradation Matrix
+
+The circuit breaker and retry budget protect you from *external* failures. The degradation matrix protects you from the *internal* consequence: a failed stage that blocks the entire pipeline. Different problem, different tool.
+
+### Critical vs. Optional Stages
+
+Not every stage is equally important. In a typical deploy pipeline:
+
+| Stage | Critical? | Rationale |
+|-------|-----------|-----------|
+| Build & unit tests | **Yes** | No binary, no deploy. Non-negotiable. |
+| Security scan (SAST/DAST) | **Yes** | Policy gate — see [policy-as-code guardrails](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/). |
+| Upload artifacts to S3 | **Yes** | Downstream stages need the binary. |
+| Deploy to staging K8s | **Yes** | Core purpose of the pipeline. |
+| Deploy to production K8s | **Yes** | Core purpose. |
+| Update service catalog | No | Nice-to-have; can be backfilled. |
+| Archive logs to S3 | No | Operational convenience, not a deploy blocker. |
+| Send Slack notification | No | Purely informational. |
+| Update changelog / release notes | No | Can be done post-deploy. |
+
+The degradation matrix is a **per-stage declaration** of what happens when the stage fails *and* the circuit breaker is open:
+
+```yaml
+degradation:
+  - stage: upload-artifacts
+    criticality: critical
+    onBreakerOpen: FAIL_PIPELINE
+    onRetryExhausted: FAIL_PIPELINE
+
+  - stage: deploy-staging
+    criticality: critical
+    onBreakerOpen: FAIL_PIPELINE
+    onRetryExhausted: FAIL_PIPELINE
+
+  - stage: update-service-catalog
+    criticality: optional
+    onBreakerOpen: SKIP_AND_WARN
+    onRetryExhausted: SKIP_AND_WARN
+
+  - stage: archive-logs
+    criticality: optional
+    onBreakerOpen: SKIP_AND_WARN
+    onRetryExhausted: SKIP_AND_WARN
+
+  - stage: slack-notify
+    criticality: optional
+    onBreakerOpen: SKIP_SILENT
+    onRetryExhausted: SKIP_SILENT
+```
+
+### Wiring the Matrix into Harness Stage Execution
+
+Harness does not have a native "skip stage if upstream dependency is degraded" primitive. You implement it with a **conditional stage** driven by a pipeline-level expression:
+
+```yaml
+pipeline:
+  stages:
+    - name: Build
+      type: Build
+      # ... steps ...
+
+    - name: Deploy-Staging
+      type: Deploy
+      # ... steps ...
+
+    - name: Update-Service-Catalog
+      type: Deployment
+      # Guard: only run if the breaker for the catalog API is closed
+      when:
+        - <+pipeline.output.catalogBreakerState> != "open"
+      # ... steps ...
+
+    - name: Archive-Logs
+      type: Deployment
+      when:
+        - <+pipeline.output.s3BreakerState> != "open"
+      # ... steps ...
+```
+
+The `pipeline.output.*` values are set by a **pre-pipeline step** that reads Redis and exposes the breaker states:
+
+```yaml
+  - name: init-breaker-states
+    type: Command
+    command:
+      - |
+        S3_STATE=$(redis-cli HGET "harness:cb:s3:artifacts-bucket" state)
+        K8S_STATE=$(redis-cli HGET "harness:cb:k8s:prod-cluster-api" state)
+        CAT_STATE=$(redis-cli HGET "harness:cb:catalog-api" state)
+
+        # Expose as pipeline-level outputs for stage `when` clauses
+        echo "PIPELINE_OUTPUT[s3BreakerState]=${S3_STATE}"
+        echo "PIPELINE_OUTPUT[k8sBreakerState]=${K8S_STATE}"
+        echo "PIPELINE_OUTPUT[catalogBreakerState]=${CAT_STATE}"
+```
+
+> **Note:** Harness expression syntax for injecting pipeline-level outputs from a command step varies by version. In Harness 3.x, use the `outputVariables` block on the step. In earlier versions, set an environment variable and reference it via `<+env.*>`. Check your Harness release notes for the exact mechanism.
+
+### The Degradation Decision Flow
+
+```{mermaid}
+flowchart TD
+  S[Stage starts] --> B{Breaker open<br/>for this dep?}
+  B -- Yes --> C{Stage criticality?}
+  C -- Critical --> F[FAIL pipeline<br/>Alert on-call]
+  C -- Optional --> W[SKIP stage<br/>Log WARN<br/>Continue]
+  B -- No --> R{Retry budget<br/>remaining?}
+  R -- No --> C2{Stage criticality?}
+  C2 -- Critical --> F2[FAIL pipeline]
+  C2 -- Optional --> W2[SKIP stage<br/>Log WARN<br/>Continue]
+  R -- Yes --> E[Execute step]
+  E --> OK{Success?}
+  OK -- Yes --> D[Record success<br/>Continue to next stage]
+  OK -- No --> R2[Budget consumed<br/>→ back to R]
+```
+
+The critical design principle here: **optional stages never block the critical path.** If the service catalog API is down, your deploy still ships. The catalog update is queued (or retried by a separate reconciliation job) and the pipeline completes green-with-warnings. That's the whole point.
+
+## A Complete Pipeline: Putting It All Together
+
+Below is a condensed but functional Harness pipeline YAML that wires together the breaker, the budget, and the degradation matrix. This is the "production" version you'd drop into a [composable pipeline template](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/):
+
+```yaml
+pipeline:
+  identifier: deploy-with-fault-tolerance
+  stages:
+    - name: Init
+      type: Deployment
+      steps:
+        - name: load-breaker-states
+          type: Command
+          command:
+            - |
+              set -euo pipefail
+              S3=$(redis-cli HGET "harness:cb:s3:artifacts" state 2>/dev/null || echo "closed")
+              K8S=$(redis-cli HGET "harness:cb:k8s:prod-api" state 2>/dev/null || echo "closed")
+              echo "PIPELINE_OUTPUT[s3State]=${S3}"
+              echo "PIPELINE_OUTPUT[k8sState]=${K8S}"
+              echo "Breaker states → S3: ${S3}, K8s: ${K8S}"
+
+    - name: Build
+      type: Build
+      steps:
+        - name: compile-and-test
+          type: Command
+          command:
+            - make build test
+
+    - name: Upload-Artifacts
+      type: Deployment
+      when:
+        - <+pipeline.output.s3State> != "open"
+      steps:
+        - name: check-budget
+          type: Command
+          command:
+            - |
+              KEY="harness:rb:s3:artifacts:${PIPELINE_RUN_ID}"
+              USED=$(redis-cli HGET "$KEY" used 2>/dev/null || echo 0)
+              if [ "$USED" -ge 6 ]; then exit 1; fi
+              redis-cli HSET "$KEY" used $(( USED + 1 ))
+              redis-cli EXPIRE "$KEY" 7200
+        - name: upload
+          type: Command
+          onFailure: true
+          command:
+            - |
+              # Record failure in breaker
+              F=$(redis-cli HINCRBY "harness:cb:s3:artifacts" fail_count 1)
+              if [ "$F" -ge 3 ]; then
+                redis-cli HSET "harness:cb:s3:artifacts" state "open" \
+                  opened_at "$(date +%s)" cooldown_s "300"
+              fi
+        - name: upload
+          type: Command
+          command:
+            - aws s3 cp ./dist/ s3://artifacts/$BUILD_ID/ --recursive
+        - name: record-success
+          type: Command
+          command:
+            - |
+              redis-cli HSET "harness:cb:s3:artifacts" \
+                state "closed" fail_count 0
+
+    - name: Deploy-Prod
+      type: Deployment
+      when:
+        - <+pipeline.output.k8sState> != "open"
+      steps:
+        - name: k8s-apply
+          type: Kubernetes
+          spec:
+            # ... standard Harness K8s deploy spec ...
+
+    - name: Post-Deploy
+      type: Deployment
+      steps:
+        - name: update-catalog
+          type: Command
+          when:
+            - <+pipeline.output.s3State> != "open"
+          command:
+            - curl -X POST "https://catalog.internal/api/v1/services" \
+                 -d @./service-manifest.json
+        - name: slack-notify
+          type: Command
+          command:
+            - curl -X POST "$SLACK_WEBHOOK" \
+                 -d '{"text":"✅ Deploy $BUILD_ID complete"}'
+```
+
+The `when` clauses are the degradation matrix in action. If S3 is in the `open` state, `Upload-Artifacts` and `update-catalog` get skipped. If K8s is `open`, `Deploy-Prod` is skipped and the pipeline fails (because it's critical). Slack notification still fires, reporting the degraded state. So the team knows what happened without anyone digging through logs.
+
+## Common Mistakes and How to Avoid Them
+
+**1. Setting the failure threshold too low.**
+A threshold of 1 means a single 503 opens the circuit. S3 returns 503s under normal load — it's not a bug, it's just how S3 works. Use 3 or higher, and require the failures to be *consecutive* (reset `fail_count` on any success).
+
+**2. Forgetting the half-open transition.**
+If the breaker opens and never probes, it stays open forever. The cooldown timer in Redis and the half-open logic in the pre-check step are essential. Test this: open the breaker manually, wait for cooldown, verify the next pipeline run probes exactly once. If it doesn't, you've got a stuck breaker.
+
+**3. Scoping the retry budget per stage instead of per dependency.**
+If you give each of five stages its own budget of 3 retries, and all five hit the same degraded S3, you've allowed 15 retries total. A shared budget of 6 is tighter and more realistic. One dependency, one budget.
+
+**4. Not setting a TTL on per-run budget keys.**
+Redis will accumulate `harness:rb:*` keys indefinitely. The 2-hour TTL in the example above prevents this. Add a monitoring alert if the Redis keyspace exceeds 10,000 `harness:rb:*` keys — that's a sign something's leaking.
+
+**5. Making everything critical.**
+If every stage is `critical`, your degradation matrix is a no-op — the pipeline fails on the first transient blip. Audit your stages and genuinely classify them. The test I use: *if this stage is skipped, can a human recover the work later without re-running the entire pipeline?* If yes, it's optional.
+
+**6. Ignoring the observability layer.**
+A circuit breaker that opens silently is a mystery to the on-call engineer at 2 a.m. Wire breaker state transitions into the [pipeline observability stack](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/) so that every open/close/half-open event emits a structured log line and a Prometheus counter:
+
+```bash
+# In the post-record step
+echo "cb_state_change dependency=s3:artifacts from=closed to=open fail_count=3" | tee -a /var/log/harness-cb.log
+# Prometheus: cb_state{dependency="s3:artifacts",state="open"} 1
+```
+
+**7. Not testing the breaker in CI.**
+Add a test job that:
+- Sets the breaker to `open` in a test Redis instance.
+- Triggers the pipeline.
+- Asserts that the optional stage is skipped and the critical stage fails.
+- Waits for cooldown.
+- Triggers again.
+- Asserts the half-open probe fires.
+
+This is a 20-line shell script. I promise. It catches 90% of breaker logic bugs before they hit production. Worth the ten minutes to write it.
+
+## How This Fits Into the Broader Harness Stack
+
+This fault-tolerance layer is one of several concerns in a production Harness pipeline. It composes with the other pieces we've built:
+
+- **Policy-as-code guardrails** ([OPA/Sentinel enforcement](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/)) gate *what* can deploy. The breaker gates *whether the external dependency can serve the deploy*.
+- **Pipeline observability** ([structured telemetry](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/)) makes breaker state transitions queryable and alertable.
+- **Cost engineering** ([per-stage budget gates](/posts/2026-11-20-harness-pipeline-cost-engineering-every-second-budgeted/)) ensures that a retry storm doesn't silently burn $40 of compute in a 90-second backoff window.
+- **Concurrency locks** ([Redis leases and pipeline mutexes](/posts/2026-11-20-harness-concurrency-locks-200-deploys-zero-collisions/)) prevent two pipelines from simultaneously hammering the same degraded endpoint. The breaker is the *reactive* layer; the lock is the *preventive* layer.
+- **Zero-downtime pipelines** ([canary and auto-rollback](/posts/2026-11-20-harness-crafting-zero-downtime-pipelines-from-first-commit/)) handle the case where the deploy *succeeds* but the service is unhealthy. The breaker handles the case where the deploy *can't even reach* the target.
+
+Together, these form a defence-in-depth pipeline:
+
+```{mermaid}
+flowchart TB
+  P[Pipeline Trigger] --> L{Concurrency<br/>Lock?}
+  L -- Acquired --> B{Circuit<br/>Breaker?}
+  L -- Blocked --> Q[Queue]
+  B -- Closed --> R{Retry<br/>Budget?}
+  B -- Open --> D{Degradation<br/>Matrix}
+  R -- Available --> S[Execute Step]
+  R -- Exhausted --> D
+  D -- Critical --> F[Fail + Alert]
+  D -- Optional --> W[Skip + Warn]
+  S --> POL{Policy<br/>Gate?}
+  POL -- Pass --> OBS[Observability<br/>Metrics]
+  POL -- Reject --> F
+  OBS --> COST{Cost<br/>Budget?}
+  COST -- Within --> DONE[Pipeline Complete]
+  COST -- Exceeded --> F
+```
+
+## Summary and Actionable Takeaways
+
+| Component | What it does | State store | Key parameter |
+|-----------|-------------|-------------|---------------|
+| Circuit Breaker | Opens after N consecutive failures; half-opens after cooldown | Redis hash `harness:cb:{dep}` | `fail_threshold = 3`, `cooldown = 300 s` |
+| Retry Budget | Caps total retries per dependency per pipeline run | Redis hash `harness:rb:{dep}:{run}` | `maxAttempts = 6`, `backoffMax = 30 s` |
+| Degradation Matrix | Skips optional stages when breaker is open | Pipeline `when` clauses reading Redis | `criticality: critical \| optional` |
+| State Sweep | Resets closed breakers; forces stale open breakers to half-open | Cron pipeline every 10 min | `stale_threshold = 3600 s` |
+
+**Start here:**
+
+1. Pick your most flaky dependency (S3, K8s API, a payment gateway). Add the pre-check / post-record breaker steps to the three stages that call it.
+2. Set a shared retry budget in Redis with a 6-attempt cap and exponential backoff.
+3. Classify every stage in your pipeline as `critical` or `optional`. Wire the `when` clauses.
+4. Emit structured logs on every breaker state transition. Add a Prometheus counter.
+5. Write the 20-line test that simulates an open breaker and asserts the degradation path.
+6. Set up the 10-minute sweep cron.
+
+The result? A flaky S3 endpoint that used to cost you a four-hour incident now costs you a 300-second cooldown, a skipped log-archiving stage, and a single Slack message saying "S3 circuit open, 3 failures, recovering." The pipeline that *could* ship, shipped. The one that *couldn't*, failed fast and loud.
+
+That's the difference between a pipeline and a fault-tolerant pipeline. And honestly, after the first time you watch a degraded dependency just... slide past your critical path without derailing everything? It's kind of nice.

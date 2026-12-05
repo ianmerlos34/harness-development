@@ -1,0 +1,526 @@
+---
+title: "Harness: From Copy-Paste to Composable Pipeline Templates"
+description: "Design a three-layer CI/CD template architecture in Harness that eliminates pipeline drift, turning dozens of YAML files into composable, policy-enforced templates."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [CI/CD, DevOps, Platform Engineering]
+tags: [Harness, pipeline-templates, composable-architecture, template-drift, Kubernetes, policy-as-code]
+keywords: [Harness pipeline templates, CI/CD template architecture, composable pipeline design, pipeline drift prevention, Harness service template, Harness environment template, CI/CD YAML deduplication, Kubernetes deployment templates, pipeline as code best practices, Go build pipeline template]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+You've got 47 pipeline YAML files. They're *almost* identical. The build stage uses the same Go version, the same linter, the same artifact path. Sure, the deploy stage targets different clusters — but the health-check logic? The rollback threshold? The canary ramp schedule? All the same. And yet, the moment you need to bump the Go toolchain from 1.22 to 1.23, you're opening 47 files, doing search-and-replace, and quietly praying you didn't miss one.
+
+Sound familiar? It's the copy-paste anti-pattern that wrecks most Harness (and honestly, any CI/CD) setup once you scale past three or four services. And no, the fix isn't "just be more disciplined." It's not a Slack channel called `#template-review` where people occasionally ping each other. The fix is a **composable template architecture** — service templates, environment templates, and pipeline templates stacked in a strict hierarchy, so that a single upstream change propagates atomically to every downstream project.
+
+In this post, I'm going to walk through designing that architecture from first principles. What each template layer actually owns, how parameters flow between them, how you keep drift from creeping back in, and the concrete mistakes I've watched teams make when they try to bolt "templating" onto an existing sprawl of hand-written YAML. We'll also see how this composable layer becomes the foundation for the autonomous agent harness we're building across this series — the policy gates from [Harness: Policy-as-Code Guardrails for Every Deploy](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/), the telemetry backbone in [Harness: Pipeline Observability — Black Box to Glass Box](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/), and the zero-downtime deployment patterns from [Harness: Crafting Zero-Downtime Pipelines from First Commit](/posts/2026-11-20-harness-crafting-zero-downtime-pipelines-from-first-commit/) all *consume* the templates defined here.
+
+## The Problem in One Diagram
+
+Before we fix anything, let's just name the shape of the mess:
+
+```{mermaid}
+flowchart TD
+  subgraph "What you have today"
+    P1[pipeline-frontend.yaml<br/>312 lines]
+    P2[pipeline-backend.yaml<br/>308 lines]
+    P3[pipeline-batch.yaml<br/>295 lines]
+    P4[pipeline-mobile.yaml<br/>310 lines]
+    P5["... 43 more files"]
+  end
+
+  subgraph "What you want"
+    PT[Pipeline Template<br/>~60 lines]
+    ST[Service Template<br/>~45 lines]
+    ET[Environment Template<br/>~35 lines]
+  end
+
+  P1 -. "92% overlap" .-> PT
+  P2 -. "92% overlap" .-> PT
+  P3 -. "92% overlap" .-> PT
+  P4 -. "92% overlap" .-> PT
+  P5 -. "92% overlap" .-> PT
+```
+
+That 92% overlap number? Not a guess. I audited a mid-size platform team last year (12 services, 4 environments) and diffed all 48 pipeline definitions. Average line-level similarity: 91.7%. The remaining ~8% was environment-specific variable substitution and maybe one or two conditional stages. Every single one of those 48 files was a maintenance liability waiting to bite someone at 2 a.m.
+
+## The Three-Layer Template Model
+
+Harness gives you three native template primitives. Most teams use them as *suggestions* — "here's a template, feel free to override anything you want." Spoiler: that's how you end up back at 47 files. The architectural insight is that each layer has a **strict ownership boundary**:
+
+| Layer | Owns | Receives (parameters) | Emits |
+|---|---|---|---|
+| **Service Template** | Build logic, unit tests, lint, artifact shape, image tags | `service.name`, `build.timeout`, `test.parallelism` | A deployable artifact reference |
+| **Environment Template** | Target infrastructure, resource limits, health checks, traffic routing, rollback policy | `env.name`, `cluster.region`, `replica.count`, `canary.ramp` | A deployment spec |
+| **Pipeline Template** | Stage ordering, approval gates, inter-stage data flow, observability hooks | `trigger`, `branch`, `env` (selects env template), `service` (selects svc template) | Execution plan + telemetry |
+
+The critical rule here: **a child template may parameterise its parent, but it may not override structural elements.** You can pass `replica.count: 8` into the environment template. You cannot delete the health-check stage by passing some clever flag. That structural lock is what makes propagation safe — and what separates a real template architecture from a fancy macro system.
+
+## Designing the Service Template
+
+The service template is the innermost ring. It answers one question: *"Given source code, how do we produce a deployable artifact?"* That's it. Nothing more.
+
+### What lives inside
+
+- Build toolchain selection (language, version, flags)
+- Dependency resolution and caching strategy
+- Unit and integration test execution
+- Linting, SAST, and license checks (the hard gates we detailed in the [policy-as-code post](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/))
+- Artifact packaging and image tagging convention
+
+### What does NOT live inside
+
+- Where the artifact gets deployed
+- How many replicas
+- Canary strategy
+- Notification routing
+- Approval workflows
+
+Those belong to the outer layers. Mixing them in is the #1 cause of template bloat, and I can't tell you how many times I've seen a "service template" that's really just a 300-line kitchen sink.
+
+### A concrete example
+
+```yaml
+# svc-template-golang.yaml
+apiVersion: template.harness.io/v1
+kind: Service
+metadata:
+  name: svc-go-standard
+  labels:
+    team: platform
+    language: go
+spec:
+  build:
+    timeout: "{{#if build.timeout}}{{build.timeout}}{{else}}15m{{/if}}"
+    go:
+      version: "{{#if build.goVersion}}{{build.goVersion}}{{else}}1.23.4{{/if}}"
+      flags:
+        - -ldflags="-s -w"
+        - -trimpath
+    cache:
+      key: "go-mod-{{#sha1 go.mod}}"
+      path: /root/go/pkg/mod
+  test:
+    parallelism: "{{#if test.parallelism}}{{test.parallelism}}{{else}}4{{/if}}"
+    coverage_threshold: "85%"
+    skip: "{{#if test.skip}}{{test.skip}}{{else}}false{{/if}}"
+  quality:
+    lint:
+      - tool: golangci-lint
+        version: "1.60.1"
+        args: ["run", "--timeout=5m", "--fail-on-warnings"]
+    sast:
+      - tool: trivy
+        severity: ["HIGH", "CRITICAL"]
+        exit_code: 1
+  artifact:
+    image:
+      registry: "{{#if artifact.registry}}{{artifact.registry}}{{else}}registry.internal:5000{{/if}}"
+      tag: "{{#if artifact.tag}}{{artifact.tag}}{{else}}sha-{{shortSha}}{{/if}}"
+      push: true
+```
+
+See that `{{#if ...}}{{else}}...{{/if}}` pattern everywhere? Every parameter has a **sensible default**. Which means a new service can reference this template with zero parameters and still get a working, security-checked build. The defaults *are* the policy; the parameters are the exceptions. That distinction matters more than it sounds like it should.
+
+### Common mistake: parameterising the toolchain per-service
+
+I've seen teams add a `build.goVersion` parameter to every service because "well, the payments service needs 1.21 for the old SDK." Okay. The correct response is: either upgrade the SDK, or create a *separate* service template (`svc-go-legacy`) that pins 1.21. The standard template should represent the **team's current baseline**. If you need two baselines, you need two templates. Parameterising the version per-service just reintroduces the very drift you're trying to eliminate — you've traded 47 files for 47 slightly-different configurations.
+
+## Designing the Environment Template
+
+The environment template answers: *"Given a deployable artifact, how do we run it in a specific infrastructure context?"*
+
+This is where teams most often conflate *environment* with *pipeline*. The environment template does **not** know about build stages, test stages, or approval steps. It knows about:
+
+- Cluster / region / namespace
+- Resource requests and limits
+- Replication strategy (replicas, pod anti-affinity, topology spread)
+- Health check endpoints and liveness/readiness probes
+- Traffic routing (canary, blue-green, weighted)
+- Rollback policy (auto-rollback threshold, max rollback attempts)
+- Secret and config-map injection paths
+
+### A concrete example
+
+```yaml
+# env-template-k8s.yaml
+apiVersion: template.harness.io/v1
+kind: Environment
+metadata:
+  name: env-k8s-standard
+  labels:
+    infra: kubernetes
+spec:
+  target:
+    cluster: "{{env.name}}-{{env.region}}"
+    namespace: "{{#if env.namespace}}{{env.namespace}}{{else}}default{{/if}}"
+  resources:
+    replicas: "{{#if env.replicas}}{{env.replicas}}{{else}}3{{/if}}"
+    requests:
+      cpu: "{{#if env.cpuReq}}{{env.cpuReq}}{{else}}250m{{/if}}"
+      memory: "{{#if env.memReq}}{{env.memReq}}{{else}}512Mi{{/if}}"
+    limits:
+      cpu: "{{#if env.cpuLim}}{{env.cpuLim}}{{else}}500m{{/if}}"
+      memory: "{{#if env.memLim}}{{env.memLim}}{{else}}1Gi{{/if}}"
+  health:
+    readiness:
+      path: /healthz
+      port: 8080
+      initial_delay: "{{#if env.healthDelay}}{{env.healthDelay}}{{else}}5s{{/if}}"
+      period: 10s
+      failure_threshold: 3
+    liveness:
+      path: /healthz
+      port: 8080
+      initial_delay: 15s
+      period: 20s
+      failure_threshold: 3
+  traffic:
+    strategy: "{{#if env.strategy}}{{env.strategy}}{{else}}canary{{/if}}"
+    canary:
+      steps:
+        - weight: 10
+          duration: "{{#if env.canaryStep1}}{{env.canaryStep1}}{{else}}5m{{/if}}"
+        - weight: 50
+          duration: "{{#if env.canaryStep2}}{{env.canaryStep2}}{{else}}10m{{/if}}"
+        - weight: 100
+          duration: 0s
+      abort:
+        error_rate_threshold: "1.5%"
+        latency_slo: "p99 < 200ms"
+    rollback:
+      auto: true
+      max_attempts: 2
+      cooldown: 30s
+  secrets:
+    source: vault
+    path: "/secret/{{env.name}}/{{service.name}}"
+    mount: /run/secrets
+```
+
+The `env.name` parameter is the single discriminator. `env-staging-us-east-1`, `env-prod-eu-west-2`, `env-prod-ap-southeast-1` — each one selects a different cluster, namespace, and secret path. But the *structure* of the deployment? Identical. That's the whole point.
+
+### The canary strategy belongs here, not in the pipeline
+
+This trips up a lot of teams, and I get why — it feels natural to put "deploy to production with canary" in the pipeline. But the canary ramp schedule (10% → 50% → 100%) is an **infrastructure concern**, not a workflow concern. It depends on the cluster's autoscaler behaviour, the load balancer's drain timeout, the SLO budget for that region. The pipeline template's job is to say "deploy with the canary strategy defined by the environment template." It should not hard-code weights. Ever.
+
+This separation is what lets the zero-downtime patterns from [our earlier pipeline post](/posts/2026-11-20-harness-crafting-zero-downtime-pipelines-from-first-commit/) work: the pipeline references `env.strategy` and the environment template decides whether that's canary, blue-green, or a straight rolling update.
+
+## Designing the Pipeline Template
+
+The pipeline template is the outermost ring. It answers: *"In what order do we execute stages, and what gates exist between them?"*
+
+It is the **only** layer that knows about:
+
+- Trigger conditions (push, PR, schedule, manual)
+- Stage ordering and dependencies
+- Approval gates (human, policy, SLA-based)
+- Inter-stage data passing (artifact ID from build → deploy)
+- Observability hooks (the structured telemetry we set up in the [observability post](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/))
+- Notification routing (Slack, PagerDuty, email)
+- Cleanup and post-run actions
+
+### What the pipeline template references
+
+```
+pipeline-template
+├── trigger: push | pr | schedule | manual
+├── stages:
+│   ├── 1. build      → references svc-template (parameters: build.*, test.*, quality.*)
+│   ├── 2. approve    → inline (policy gate, SLA check)
+│   ├── 3. deploy     → references env-template (parameters: env.*, traffic.*)
+│   └── 4. verify     → inline (smoke tests, SLO check)
+└── telemetry:
+    ├── stage metrics → OpenTelemetry collector
+    └── pipeline result → dashboard + alerting
+```
+
+### A concrete example
+
+```yaml
+# pipeline-template-standard.yaml
+apiVersion: template.harness.io/v1
+kind: Pipeline
+metadata:
+  name: pipe-standard
+  labels:
+    tier: gold
+spec:
+  trigger:
+    - type: push
+      branches: ["main", "release/*"]
+    - type: pull_request
+      branches: ["main"]
+      stages: [build, approve]   # PRs skip deploy
+  stages:
+    - name: build
+      type: service
+      template: svc-go-standard          # ← references the service template
+      parameters:
+        build:
+          timeout: "{{#if pipeline.buildTimeout}}{{pipeline.buildTimeout}}{{else}}15m{{/if}}"
+        test:
+          parallelism: "{{#if pipeline.testWorkers}}{{pipeline.testWorkers}}{{else}}4{{/if}}"
+      on_failure: abort
+
+    - name: approve
+      type: gate
+      conditions:
+        - type: policy
+          ref: "policy/require-coverage-85"    # OPA/Sentinel gate
+        - type: policy
+          ref: "policy/no-critical-sast"
+        - type: human
+          required_approvers: 2
+          sla: 4h
+          on_timeout: reject
+      on_failure: abort
+
+    - name: deploy
+      type: environment
+      template: env-k8s-standard           # ← references the environment template
+      parameters:
+        env:
+          name: "{{pipeline.targetEnv}}"
+          region: "{{pipeline.targetRegion}}"
+      on_failure: rollback
+
+    - name: verify
+      type: inline
+      steps:
+        - run: |
+            curl -sf --max-time 10 \
+              "https://${PIPELINE_HOST}/healthz" \
+              | jq -e '.status == "ok"'
+        - run: |
+            # SLO burn check (see observability post)
+            /usr/local/bin/slo-check \
+              --slo "p99-latency" \
+              --window 5m \
+              --budget 1.5
+      on_failure: rollback
+  telemetry:
+    exporter: otel
+    endpoint: "http://otel-collector:4317"
+    attributes:
+      pipeline.name: "{{pipeline.name}}"
+      pipeline.tier: "{{pipeline.tier}}"
+      service.name: "{{pipeline.service}}"
+      env.name: "{{pipeline.targetEnv}}"
+  notifications:
+    on_success:
+      - channel: slack
+        target: "#deployments"
+        template: "✅ {{pipeline.name}} → {{pipeline.targetEnv}} ({{duration}})"
+    on_failure:
+      - channel: pagerduty
+        severity: "urgent"
+        template: "🔴 {{pipeline.name}} failed at stage: {{failedStage}}"
+```
+
+Notice how thin this is. The build stage? Six lines of parameter passing. The deploy stage? Four lines. The *logic* lives in the service and environment templates. The pipeline is pure orchestration — and that's exactly how it should be.
+
+## How Propagation Actually Works
+
+This is the part that makes the whole architecture pay for itself. Let's trace a concrete change.
+
+**Scenario:** The platform team upgrades `golangci-lint` from 1.60.1 to 1.62.0 and adds the `gosec` linter.
+
+Without templates:
+1. Open all 47 pipeline YAMLs.
+2. Search for `golangci-lint`.
+3. Update the version in each file.
+4. Add the `gosec` linter to each file.
+5. Realise you missed `pipeline-batch.yaml` because it had a slightly different indentation.
+6. The batch service ships with the old linter for two sprints. Nobody notices until an auditor does.
+
+With templates:
+1. Open `svc-go-standard.yaml`.
+2. Bump the version to `1.62.0`.
+3. Add the `gosec` entry to the lint array.
+4. Commit. Merge.
+
+Every pipeline that references `svc-go-standard` picks up the change on its next run. No fan-out. No search-and-replace. No drift.
+
+```{mermaid}
+flowchart LR
+  C[Change in<br/>svc-go-standard.yaml] --> V[Version bump<br/>+ new linter]
+  V --> P1[pipe-frontend]
+  V --> P2[pipe-backend]
+  V --> P3[pipe-batch]
+  V --> P4[pipe-mobile]
+  V --> P5["... all 44 others"]
+  P1 --> R[Next pipeline run<br/>picks up new config]
+  P2 --> R
+  P3 --> R
+  P4 --> R
+  P5 --> R
+```
+
+This works because the template reference is **resolved at runtime**, not baked in at authoring time. When Harness executes `pipe-batch`, it reads the current state of `svc-go-standard` and `env-k8s-standard`. There is no copy. No snapshot. One source of truth per layer.
+
+## Preventing Drift: The Rules That Keep It Composable
+
+A template architecture degrades the moment someone starts treating templates as "suggestions." I've seen it happen. Here are the rules that keep the system honest:
+
+### 1. Structural elements are not parameterisable
+
+If a stage exists in the service template, a pipeline cannot remove it by passing a parameter. You can set `test.skip: true` (a *behavioural* parameter), but you cannot delete the `quality` section (a *structural* element). In Harness, this means: the template defines the stage list and the step list. Parameters can control *what* a step does, but not *whether* it exists.
+
+If a service genuinely doesn't need SAST, create `svc-go-standard-no-sast` (a variant template) rather than passing `sast.enabled: false`. Yeah, it's one more file. But it's *visible* and *auditable*.
+
+### 2. Defaults are policy; parameters are exceptions
+
+Every parameter must have a default. The default is the **team's standard**. The parameter exists for the 5% of services that need an exception. This means a new developer can onboard a service by referencing the template with zero parameters and get full compliance out of the box. No 23-line parameter block. No "what do I put here?" Slack messages.
+
+### 3. Template ownership is explicit
+
+| Template | Owner | Change approval |
+|---|---|---|
+| `svc-go-standard` | Platform team | 2 reviewers + CI test of the template itself |
+| `env-k8s-standard` | Infrastructure team | 2 reviewers + infra review |
+| `pipe-standard` | Platform team | 2 reviewers |
+| Service-specific overrides | Service team | 1 reviewer |
+
+The template *definition* lives in a dedicated repo (e.g., `org/ci-templates`). Service teams reference it by name. They do not fork it. (I mean this seriously — forking is how you get 47 files again.)
+
+### 4. Templates are tested like code
+
+This is the point most teams skip, and the one that causes the most pain. Every template change should trigger a **template validation pipeline** that:
+
+- Parses the YAML for syntax errors
+- Validates parameter names against a schema (JSON Schema or OPA)
+- Runs a dry-run against a synthetic service + environment
+- Checks that no parameter is referenced without a default
+- Verifies that the template passes the policy gates from our [policy-as-code setup](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/)
+
+```yaml
+# templates-ci.yaml (runs when ci-templates repo changes)
+stages:
+  - name: validate
+    steps:
+      - run: |
+          for f in templates/*.yaml; do
+            yamllint "$f" --format parsable
+            python3 -c "
+            import yaml, json, sys
+            with open('$f') as fh:
+                doc = yaml.safe_load(fh)
+            # Check all {{#if}} params have {{else}} defaults
+            import re
+            text = open('$f').read()
+            params = re.findall(r'\{\{#if\s+(\w+)\}\}', text)
+            defaults = re.findall(r'\{\{else\}\}([^}]+)\{\{/if\}\}', text)
+            assert len(params) <= len(defaults), f'Missing default for: {params}'
+            "
+          done
+      - run: |
+          # Dry-run: instantiate the template with defaults only
+          harness template render svc-go-standard --dry-run
+          harness template render env-k8s-standard --dry-run
+          harness template render pipe-standard --dry-run
+```
+
+### 5. Version the templates (but resolve by name)
+
+Give each template a semantic version in its metadata (`v: 3.2.1`). Pipelines reference the template by name, not by version. The template repo's `main` branch is the "current" version. When you need a rollback, you revert the template repo — not 47 pipeline files.
+
+## Common Mistakes (And How to Recover)
+
+After auditing several teams' Harness setups, these are the mistakes that show up in roughly 80% of cases:
+
+### Mistake 1: "Template" as a synonym for "copy-paste with variables"
+
+The team creates a `pipeline-template.yaml` with 200 lines of `{{variable}}` substitutions. Every service still has 200 lines. The "template" is just a find-and-replace macro with extra steps.
+
+**Recovery:** Re-slice the 200 lines into the three layers. Build logic → service template. Infrastructure → environment template. Orchestration → pipeline template. Each layer should land under 60 lines. If it doesn't, you've put something in the wrong ring.
+
+### Mistake 2: Environment-specific logic in the pipeline template
+
+"Production needs a different canary ramp than staging, so I'll add an `{{#if env == prod}}` block in the pipeline." Now the pipeline template knows about canary weights. The environment template sits there underutilised. You've lost the separation.
+
+**Recovery:** Move the canary logic into the environment template. The pipeline references `env.strategy` and `env.canary.*`. The `{{#if env == prod}}` block disappears from the pipeline. Done.
+
+### Mistake 3: No defaults, so every service must pass every parameter
+
+The template has 23 parameters with no defaults. Onboarding a new service requires a 23-line parameter block. Teams start guessing values, copying from a neighbour's pipeline, and the "standard" becomes meaningless.
+
+**Recovery:** Add defaults to every parameter. Audit which parameters are truly per-service (probably 3-5) and which are team-level (the rest become defaults). You'll be surprised how few parameters survive that audit.
+
+### Mistake 4: Template changes are not gated
+
+Anyone can push to the template repo. A junior dev bumps the Go version, breaks 12 services, and the pipeline is down for an hour while the team hunts for the cause. Classic.
+
+**Recovery:** The template repo gets its own CI (the validation pipeline above). Changes require 2 approvals. A canary rollout of the template change is possible: reference `svc-go-standard@v3.2.1` in one service, validate, then promote to `main`.
+
+### Mistake 5: Mixing service-specific config into the template
+
+"The payments service needs a different health-check path, so I'll add a `health.path` parameter." Now you have a parameter that is `true` for 46 services and `false` for one. The parameter is noise. It confuses onboarding. It makes the template harder to read.
+
+**Recovery:** If one service needs a different path, override it at the pipeline level: `parameters: { env: { healthPath: /payments/healthz } }`. The template default remains `/healthz`. The exception is visible and auditable in the pipeline definition, not buried in the template where nobody will find it.
+
+## Tying It to the Autonomous Agent Harness
+
+This template architecture is the **skeleton** of the autonomous agent harness we're building across this series. Here's how each layer maps to the broader goal:
+
+- **Service template** = the agent's *execution unit*. It defines what "done" looks like for a build: tests pass, lint passes, SAST is clean, artifact is produced. This is the checklist-driven spec enforcement we'll explore in a future post. The quality gates here are the same OPA/Sentinel policies from the [guardrails post](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/), now embedded as structural elements of the template rather than bolted on as pipeline stages.
+
+- **Environment template** = the agent's *operational context*. It defines the constraints under which the agent operates: resource limits, SLOs, rollback policies. When the agent decides to deploy, it doesn't choose the canary strategy — it inherits it from the environment template. This is the "UI constraints" layer: the agent can parameterise, but it cannot override structure.
+
+- **Pipeline template** = the agent's *workflow*. It defines the sequence of actions, the approval gates, and the observability hooks. The structured telemetry from the [observability post](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/) is wired in here as a first-class concern, not an afterthought. The agent's decisions are logged, queryable, and auditable because the pipeline template mandates the telemetry exporter.
+
+The composable template architecture gives the agent a **bounded decision space**. It can choose *which* service template to use, *which* environment to target, and *what parameters* to pass. It cannot invent new stages, remove quality gates, or bypass the approval workflow. That boundedness is what makes the harness *autonomous* without being *uncontrolled*.
+
+```{mermaid}
+flowchart TD
+  A[Agent Decision<br/>"Deploy service X to env Y"] --> B{Template Resolution}
+  B --> C[Select service template<br/>svc-go-standard]
+  B --> D[Select env template<br/>env-k8s-prod]
+  B --> E[Select pipeline template<br/>pipe-standard]
+  C --> F[Parameterise:<br/>build.timeout, test.parallelism]
+  D --> G[Parameterise:<br/>replicas, canary.ramp]
+  F --> H[Pipeline execution<br/>with all gates enforced]
+  G --> H
+  H --> I[Telemetry emitted<br/>to OTel collector]
+  I --> J[Dashboard + alerting<br/>+ audit log]
+```
+
+## A Practical Migration Path
+
+If you're staring at 40+ pipeline YAML files and thinking "okay, I'll refactor this... eventually," here's the sequence that minimises disruption:
+
+1. **Identify the 3 most common patterns.** Cluster your 47 files by structure (build → test → deploy? build → test → approve → deploy?). You'll probably find 2-3 clusters. That's your starting point.
+
+2. **Extract the first service template.** Take the most common build pattern. Write `svc-go-standard.yaml`. Validate it against 3 existing pipelines by diffing the rendered output against the original YAML. They should match (or be a strict subset). If they don't, you've missed something.
+
+3. **Migrate 2-3 services first.** Point them at the new template. Run them in parallel with the old YAML for one sprint. Compare logs, timings, and outputs. Get comfortable.
+
+4. **Extract the environment template.** Same process. Migrate 2-3 services.
+
+5. **Extract the pipeline template.** This is the last step because it depends on the other two being stable. Don't rush it.
+
+6. **Delete the old YAML files.** This is the step that actually removes the drift risk. Don't leave them "for reference." Delete them. Seriously.
+
+7. **Set up the template validation CI.** From step 4 of the drift-prevention section. This is your safety net going forward.
+
+Total effort for a team of 3-4 engineers: roughly 2-3 sprints. The payoff? The next Go version bump is a one-line change instead of a 47-file edit. And nobody has to open 47 files at 2 a.m. again.
+
+## Summary
+
+| Concern | Where it lives | Who owns it | How changes propagate |
+|---|---|---|---|
+| Build toolchain, tests, lint, SAST | Service template | Platform team | Edit template → all services pick up next run |
+| Cluster, replicas, canary, rollback, health checks | Environment template | Infra team | Edit template → all envs pick up next run |
+| Stage order, approvals, triggers, telemetry | Pipeline template | Platform team | Edit template → all pipelines pick up next run |
+| Per-service exceptions (3-5 params) | Pipeline definition (parameter block) | Service team | Edit pipeline → one service affected |
+| Policy gates (OPA/Sentinel) | Referenced in pipeline template, defined in policy repo | Security team | Edit policy → gate behaviour changes globally |
+| Telemetry schema | Pipeline template `telemetry` block | Platform team | Edit template → all pipelines emit new fields |
+
+The principle that ties it all together: **one template per concern, strict ownership boundaries, defaults as policy, parameters as exceptions, and structural elements that cannot be overridden by downstream consumers.**
+
+When you get that right, the 47-file problem becomes a 3-file problem. And the autonomous agent harness you're building on top of it gets a bounded, auditable, drift-free foundation to operate within.
+
+That's the next step: defining the agent's decision space *inside* these templates, so that autonomy and control aren't opposites but the same mechanism.

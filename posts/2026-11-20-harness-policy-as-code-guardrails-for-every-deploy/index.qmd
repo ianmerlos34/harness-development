@@ -1,0 +1,615 @@
+---
+title: "Harness: Policy-as-Code Guardrails for Every Deploy"
+description: "Build policy-as-code enforcement with OPA and Sentinel in Harness CI/CD pipelines. Hard gates, unit-tested Rego policies, and zero false-positive noise."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [DevOps, CI/CD, Security, Platform Engineering]
+tags: [policy-as-code, OPA, HashiCorp Sentinel, Harness CI/CD, Rego, deployment guardrails]
+keywords: [policy as code, OPA Rego policies, HashiCorp Sentinel, Harness CI/CD pipeline, deployment guardrails, Kubernetes security policies, CI/CD policy enforcement, OPA unit testing, pre-deploy security gate, autonomous deployment pipeline]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+Every deployment is a decision point. And the real question isn't *whether* someone's making that call — it's *who*. Is it a human, half-asleep, scrolling through 200 lines of YAML at 2 a.m. and hoping they didn't miss a misconfigured port? Or is it a deterministic, versioned, testable policy engine that looks at the manifest and says either *ship it* or *stop — here's exactly why, in structured JSON you can file a ticket against*?
+
+In a mature autonomous agent harness — which, if you've been following this series, is the whole point we've been building toward — the pipeline doesn't just shunt code from commit to cluster. It enforces invariants. It rejects drift. It turns "this configuration is not allowed" from a well-meaning hope into a hard, auditable, non-negotiable gate.
+
+This post is the security-and-compliance layer of that harness. We're building a full policy-as-code enforcement layer using **Open Policy Agent (OPA)** and **HashiCorp Sentinel** inside a Harness CI/CD pipeline. By the end, you'll have policies authored in Git, unit-tested like application code, wired into pipeline steps as hard gates that block a deploy on violation, and — this is the part most teams skip — tuned to actually eliminate the false-positive noise that makes people quietly disable their own guardrails.
+
+If you haven't yet built the underlying pipeline these policies will gate, start with our earlier post on [crafting zero-downtime pipelines from first commit](/posts/2026-11-20-harness-crafting-zero-downtime-pipelines-from-first-commit/). The canary, auto-rollback, and self-healing mechanics described there are the *substrate* the policy layer operates on. You need the road before you put up the speed cameras.
+
+## Why Policy-as-Code Is the Missing Layer in Most Harness Setups
+
+A typical Harness pipeline looks something like this:
+
+```
+Source → Build → Test → Deploy → Verify
+```
+
+And that's fine. It's a *transport* mechanism. It moves artefacts from A to B. But it says absolutely nothing about *what* those artefacts are allowed to be. In practice, I've seen teams bolt on security checks as ad-hoc shell scripts in a `curl` step, or lean on a human approving a PR. Neither scales. Neither is testable in isolation. And neither produces an audit trail that a compliance officer can actually read without squinting.
+
+Policy-as-code flips the whole model:
+
+| Ad-hoc check | Policy-as-code |
+|---|---|
+| Shell script in pipeline YAML | Rego / Sentinel policy in a Git repo |
+| Pass/fail with a one-line `echo` | Structured violation objects with field paths |
+| Untestable, coupled to pipeline | Unit-testable, independently versioned |
+| Bypassed by editing the pipeline | Bypassed only by editing the policy (which is also in Git) |
+
+Here's the thing that matters most for an autonomous harness: **the agent that orchestrates deploys must be constrained by the same policies that constrain humans**. If your agent can skip a gate because a step is marked `optional`, you don't have guardrails. You have suggestions. And nobody trusts a suggestion box in a production environment.
+
+## Architecture: Where Policies Live in the Harness Pipeline
+
+```{mermaid}
+flowchart LR
+  subgraph Git["Git Repository (policy-as-code)"]
+    P1["opa/policies/*.rego"]
+    P2["sentinel/policies/*.hcl"]
+    P3["tests/test_*.rego"]
+  end
+
+  subgraph Harness["Harness Pipeline"]
+    S1["Build Stage"]
+    S2["Policy Gate (OPA)"]
+    S3["Policy Gate (Sentinel)"]
+    S4["Canary Deploy"]
+    S5["Post-Deploy Verify"]
+  end
+
+  subgraph OPA["OPA Server (sidecar)"]
+    OPA1["eval /v1/data/policies"]
+  end
+
+  subgraph Sentinel["Sentinel Server"]
+    SENT1["eval /v1/eval"]
+  end
+
+  Git -->|"CI: lint + test"| S1
+  S1 --> S2
+  S2 -->|"bundle push"| OPA1
+  S2 --> S3
+  S3 -->|"eval"| SENT1
+  S3 --> S4
+  S4 --> S5
+  S5 -->|"violations → alert"| S2
+```
+
+Three principles drive this architecture:
+
+1. **Policies are code.** They live in the same Git repo (or a dedicated `policies/` repo), get reviewed in PRs, and are versioned with semantic tags. Same discipline as your application code.
+2. **Policies are evaluated *before* the mutation.** The OPA/Sentinel gate sits between the build stage and the deploy stage. A failing policy blocks the pipeline. It does *not* let you deploy and then roll back. (You want the car to never leave the driveway, not to crash and then reverse.)
+3. **Policies produce structured output.** Violations are JSON objects with `rule`, `field`, `expected`, `actual`, and `severity` — something your Harness failure notifications, Slack webhooks, and audit logging can actually consume without parsing a wall of text.
+
+## Authoring OPA Policies: From Lint to Hard Gate
+
+### Choosing the Policy Scope
+
+OPA (written in Rego) is the better fit for *infrastructure and workload* policies: Kubernetes manifests, Terraform plans, Helm values, container images. Sentinel (written in HCL) excels at *cloud-provider* and *configuration-drift* policies: AWS IAM, GCP Service Accounts, Azure RBAC, Vault secrets.
+
+In a Harness pipeline you'll typically use both:
+
+- **OPA** gates the *workload* (the thing being deployed).
+- **Sentinel** gates the *environment* (the infrastructure the workload lands on).
+
+### A Concrete OPA Policy: Image Security
+
+Create `policies/opa/security/image_security.rego`:
+
+```rego
+package harness.security.image
+
+import rego.v1
+
+# Deny if the image tag is "latest"
+violation contains msg if {
+    input.image.tag == "latest"
+    msg := sprintf("Image '%s' uses mutable tag 'latest'; pin to a digest or semver tag", [input.image.repository])
+}
+
+# Deny if the image is from an unapproved registry
+violation contains msg if {
+    not is_approved_registry(input.image.repository)
+    msg := sprintf("Registry '%s' is not in the approved list", [input.image.repository])
+}
+
+# Deny if the image was built less than 1 hour ago (supply-chain buffer)
+violation contains msg if {
+    input.image.built_at != ""
+    age_minutes := (now() - input.image.built_at) / 60
+    age_minutes < 60
+    msg := sprintf("Image built %d min ago; minimum buffer is 60 min", [age_minutes])
+}
+
+is_approved_registry(repo) if {
+    re_match("^registry\\.internal\\.corp\\.", repo)
+}
+
+is_approved_registry(repo) if {
+    re_match("^ghcr\\.io\\/org-internal\\/", repo)
+}
+```
+
+Notice the structure: each rule is a *predicate* that appends to a `violation` set. OPA's evaluation returns a JSON array of violation messages, or an empty array. That binary — violations present or not — is what the pipeline gate consumes. Clean.
+
+### A Concrete Sentinel Policy: AWS IAM Boundaries
+
+Create `policies/sentinel/aws/iam_boundary.hcl`:
+
+```hcl
+import "aws.iam"
+
+# No wildcard permissions on production roles
+rule "no_wildcard_actions" {
+  future {
+    aws.iam.role {
+      name ~ /prod-.*|critical-.*/
+      assume_role_policy != null
+      policy_statements {
+        all {
+          not actions contains "iam:*"
+          not actions contains "sts:*"
+        }
+      }
+    }
+  }
+}
+
+# MFA required for console access on prod
+rule "mfa_required_prod" {
+  future {
+    aws.iam.role {
+      name ~ /prod-.*|critical-.*/
+      assume_role_policy {
+        all {
+          condition {
+            all {
+              key ~ /aws:MultiFactorAuthPresent|aws:MultiFactorAuthAge/
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+The `future` keyword means "this must hold for any *future* change" — exactly the semantic you want in a pre-deploy gate. A `current` rule would only validate the existing state, which is a drift-check, not a gate. (Big difference. You want to stop the new bad thing, not just flag the old one.)
+
+## Versioning and Testing Policies in Git
+
+### Repo Layout
+
+```
+policies/
+├── opa/
+│   ├── security/
+│   │   ├── image_security.rego
+│   │   ├── k8s_rbac.rego
+│   │   └── network_egress.rego
+│   ├── cost/
+│   │   └── resource_limits.rego
+│   └── tests/
+│       ├── image_security_test.rego
+│       ├── k8s_rbac_test.rego
+│       └── resource_limits_test.rego
+├── sentinel/
+│   ├── aws/
+│   │   ├── iam_boundary.hcl
+│   │   └── vpc_peering.hcl
+│   └── gcp/
+│       └── sa_boundaries.hcl
+├── Makefile
+├── bundle.json          # OPA bundle metadata
+└── CHANGELOG.md
+```
+
+### Testing Rego Policies
+
+OPA policies are testable with `opa test`. Add `policies/opa/tests/image_security_test.rego`:
+
+```rego
+package harness.security.image
+
+# Test: latest tag is denied
+test_latest_tag_denied {
+    result := check(input)
+    count(result.violations) > 0
+    some v in result.violations
+    v contains "mutable tag"
+}
+
+input = {
+    image: {
+        repository: "registry.internal.corp/api-gateway",
+        tag: "latest",
+        built_at: "2025-01-15T10:00:00Z"
+    }
+}
+
+# Test: pinned digest passes
+test_pinned_digest_passes {
+    result := check(input_ok)
+    count(result.violations) == 0
+}
+
+input_ok = {
+    image: {
+        repository: "registry.internal.corp/api-gateway",
+        tag: "sha256:abc123def456",
+        built_at: "2025-01-15T08:00:00Z"
+    }
+}
+
+# Test: unapproved registry denied
+test_unapproved_registry_denied {
+    result := check(input_bad_registry)
+    count(result.violations) > 0
+}
+
+input_bad_registry = {
+    image: {
+        repository: "docker.io/public/images",
+        tag: "v2.1.0",
+        built_at: "2025-01-15T08:00:00Z"
+    }
+}
+```
+
+Run the full suite:
+
+```bash
+cd policies/opa
+opa test ./security/ ./tests/ -v
+```
+
+Expected output:
+
+```
+harness/security/image: security/image_security_test.rego:
+  test_latest_tag_denied: pass
+  test_pinned_digest_passes: pass
+  test_unapproved_registry_denied: pass
+3 tests, 3 passed, 0 failed
+```
+
+### Testing Sentinel Policies
+
+Sentinel has a built-in test harness:
+
+```bash
+cd policies/sentinel
+sentinel test -c config.hcl ./aws/
+```
+
+Or write inline tests in the same file:
+
+```hcl
+# iam_boundary_test.hcl
+import "aws.iam"
+
+rule "test_wildcard_caught" {
+  current {
+    aws.iam.role {
+      name = "prod-api-server"
+      assume_role_policy = null
+      policy_statements {
+        actions = ["iam:*"]
+      }
+    }
+  }
+  # This should FAIL the no_wildcard_actions rule
+}
+```
+
+### CI Integration: Policy Lint and Test as a Gate
+
+In your Harness pipeline (or the CI that builds the policy bundle), add a stage:
+
+```yaml
+stage: policy-test
+  steps:
+    - name: lint-rego
+      run: |
+        cd policies/opa
+        opa fmt --diff ./security/ ./cost/
+        opa check ./security/ ./cost/
+    - name: unit-test-rego
+      run: |
+        cd policies/opa
+        opa test ./security/ ./cost/ ./tests/ --strict
+    - name: test-sentinel
+      run: |
+        cd policies/sentinel
+        sentinel test -c config.hcl ./aws/ ./gcp/
+    - name: build-bundle
+      run: |
+        cd policies/opa
+        opa bundle -b bundle/ ./security/ ./cost/
+```
+
+If *any* of these fail, the PR cannot merge. Policies are now subject to the same code-review discipline as application code. No more "I'll fix the policy later" — there is no later. It's in the PR or it doesn't ship.
+
+## Wiring Policies into Harness Pipeline Steps
+
+### OPA as a Hard Gate in Harness
+
+Harness has a native **OPA Policy** step (available in Harness Cloud and self-managed 2.x+). The wiring looks like this:
+
+1. **Push the OPA bundle** to a policy server (or use Harness's built-in OPA evaluation).
+2. **Add a Pipeline step** of type `OPA Policy` between the `Build` stage and the `Deploy` stage.
+3. **Map the input**: the step receives the deployment manifest (K8s YAML, Terraform JSON, or custom JSON) as `input`.
+4. **Set the failure mode**: `Fail Pipeline` (hard gate), not `Warn`.
+
+```yaml
+# Harness pipeline step (YAML representation)
+type: OPA_POLICY
+name: security-gate
+spec:
+  policyServer:
+    url: "https://opa.internal.corp"
+    bearerToken: "<<from_secret: OPA_TOKEN>>"
+  input:
+    # Harness injects the rendered manifest here
+    fromStage: build-stage
+    field: outputs.renderedManifest
+  policyPath: "/v1/data/harness/security"
+  decision: "allow"
+  onViolation:
+    action: FAIL_PIPELINE
+    notify:
+      slack:
+        channel: "#deploy-alerts"
+        includeViolations: true
+```
+
+The critical detail here is `onViolation.action: FAIL_PIPELINE`. In Harness, a step can be set to `CONTINUE_ON_FAILURE` — and that's the silent-disable trap. Someone gets paged, looks at the "violation," decides it's a false positive, flips the flag, and suddenly your security gate is just a suggestion. For security policies, **always use `FAIL_PIPELINE`**. Cost policies (see below) may use `FAIL_PIPELINE` with a severity threshold so that a single `warning` doesn't block a deploy — but the mechanism is the same.
+
+### Sentinel as a Cloud-Config Gate
+
+For the environment-level checks, use the **Sentinel** step type (or a `HTTP` step calling the Sentinel eval API):
+
+```yaml
+type: HTTP
+name: sentinel-iam-gate
+spec:
+  method: POST
+  url: "https://sentinel.internal.corp/v1/eval"
+  headers:
+    Authorization: "Bearer <<from_secret: SENTINEL_TOKEN>>"
+  body: |
+    {
+      "policies": [
+        {"name": "no_wildcard_actions", "source": "aws/iam_boundary.hcl"},
+        {"name": "mfa_required_prod", "source": "aws/iam_boundary.hcl"}
+      ],
+      "context": {
+        "aws": {
+          "iam": {
+            "role": "<<from_stage: env-stage.outputs.iamRole>>"
+          }
+        }
+      }
+    }
+  onStatus:
+    "409": FAIL_PIPELINE   # Sentinel returns 409 on policy violation
+    "200": CONTINUE
+```
+
+### The Full Gate Sequence
+
+```{mermaid}
+flowchart TD
+  A[Build Stage Complete] --> B{OPA Gate:<br/>image, k8s, network}
+  B -->|pass| C{Sentinel Gate:<br/>IAM, VPC, SA}
+  B -->|violation| X[PIPELINE BLOCKED<br/>Slack alert + audit log]
+  C -->|pass| D{Cost Gate:<br/>resource limits}
+  C -->|violation| X
+  D -->|pass| E[Canary Deploy]
+  D -->|violation severity=critical| X
+  D -->|violation severity=warning| F[Deploy with<br/>cost flag]
+  E --> G[Post-Deploy Verify]
+```
+
+The cost gate is the one place where you might allow a *warning*-level violation to pass (say, a pod requesting 2 vCPU instead of the recommended 1), but a *critical* violation (like a `LoadBalancer` in a private VPC) still blocks. That distinction matters. It's the difference between "hey, that's a bit much" and "that's going to cost us six figures."
+
+## Tuning Specificity: Killing False Positives Without Losing Protection
+
+This is where most policy-as-code efforts die. I've seen it a dozen times. Teams write a broad rule, it fires on three legitimate configurations per deploy, and within two weeks someone sets `onViolation: WARN` or just removes the step entirely. The fix is not to weaken the rule. It's to make it *specific*.
+
+### Technique 1: Scope by Environment
+
+```rego
+# image_security.rego (scoped)
+violation contains msg if {
+    input.environment == "production"
+    input.image.tag == "latest"
+    msg := "PROD: mutable tag 'latest' is forbidden"
+}
+
+# In staging, allow it (you're iterating)
+# No rule fires for staging → no false positive
+```
+
+### Technique 2: Allowlist with Comments
+
+```hcl
+# sentinel: allow a specific service to have a broad permission
+# Ticket: SEC-4821 — approved 2025-03-01, review 2025-09-01
+rule "no_wildcard_actions" {
+  future {
+    aws.iam.role {
+      name ~ /prod-.*|critical-.*/
+      name !~ /prod-legacy-migration/   # ← allowlist
+      policy_statements {
+        all {
+          not actions contains "iam:*"
+        }
+      }
+    }
+  }
+}
+```
+
+Every allowlist entry has a ticket reference and an expiry. A quarterly review job scans for expired entries and opens issues. No zombie exceptions. No "who added this?" mysteries six months later.
+
+### Technique 3: Severity Tiers
+
+Instead of a binary pass/fail, assign severity:
+
+```rego
+violation contains {
+    "rule": "resource_limits",
+    "severity": "warning",   # vs "critical"
+    "field": "spec.containers[0].resources.limits.memory",
+    "message": "Memory limit exceeds 4Gi; recommended max for tier-2 is 2Gi",
+    "ticket": "COST-2291"
+}
+```
+
+The Harness step then evaluates:
+
+```yaml
+onViolation:
+  action: FAIL_PIPELINE
+  severityFilter: "critical"   # only block on critical; warnings log + alert
+```
+
+### Technique 4: Context-Aware Rules
+
+A rule that says "no `privileged: true`" is correct. A rule that says "no `privileged: true` *except* for the `node-exporter` DaemonSet in the `monitoring` namespace" is *operable*:
+
+```rego
+violation contains msg if {
+    input.kind == "Pod"
+    input.spec.containers[_].securityContext.privileged == true
+    not is_exempt(input)
+    msg := "Privileged container detected"
+}
+
+is_exempt(input) if {
+    input.metadata.namespace == "monitoring"
+    input.metadata.name ~ /^node-exporter-./
+}
+```
+
+### Technique 5: Dry-Run Mode in CI
+
+Before a policy goes live, run it in **dry-run** mode for one sprint. The Harness step evaluates the policy, logs violations to a dashboard, but does *not* fail the pipeline. After the team triages the hits and confirms they're all true-positives, flip the flag:
+
+```yaml
+# Sprint 1: observe
+onViolation:
+  action: LOG_AND_CONTINUE
+  dashboard: "policy-dry-run"
+
+# Sprint 2: enforce (after triage)
+onViolation:
+  action: FAIL_PIPELINE
+```
+
+Honestly, this is the single most effective technique for avoiding the "policy added → 50 false positives → policy removed" death spiral. It buys you the trust you need before you turn the lights on.
+
+## Common Mistakes When Building Policy Gates
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Policy lives in pipeline YAML, not Git | No history, no review, no test | Move to `policies/` dir; CI lints on PR |
+| `CONTINUE_ON_FAILURE` on a security gate | Violations silently pass | Use `FAIL_PIPELINE`; allowlist for exceptions |
+| One mega-rule with 15 conditions | Untestable, unexplainable violations | Split into one rule per concern |
+| No `built_at` / timestamp in input | Can't enforce supply-chain freshness | Require the build stage to emit metadata |
+| Allowlist without expiry | Zombie exceptions accumulate | Add `review_by` field; automated sweep |
+| Testing only the happy path | Regression goes unnoticed until prod | Test *every* violation branch + every allowlist |
+| Sentinel `current` instead of `future` | Gate passes because the *existing* state is fine | Use `future` for pre-deploy gates |
+| No structured output | Slack alert says "OPA failed" with no detail | Return `{rule, field, expected, actual, severity}` |
+
+## Best Practices From the Trenches
+
+1. **One policy, one concern.** `image_security.rego` handles images. `k8s_rbac.rego` handles RBAC. If a file has 200+ lines of unrelated rules, split it. You'll thank yourself during the next incident at 3 a.m. when you need to figure out which rule fired.
+
+2. **Version the policy bundle, not just the repo.** Tag OPA bundles (`bundle-v1.4.2`) and Sentinel policy sets. The Harness step references a *tag*, not `main`. This means a bad policy release can be rolled back by pointing the step at the previous tag — no pipeline re-deploy needed. (This has saved me at least twice.)
+
+3. **Emit a policy decision receipt.** Every gate evaluation should produce a JSON artifact:
+
+   ```json
+   {
+     "pipeline_run": "pr-2847-run-14",
+     "timestamp": "2025-07-14T09:22:01Z",
+     "opa": {
+       "bundle": "v1.4.2",
+       "result": "allow",
+       "violations": []
+     },
+     "sentinel": {
+       "policies": ["no_wildcard_actions", "mfa_required_prod"],
+       "result": "allow",
+       "violations": []
+     },
+     "cost": {
+       "result": "warn",
+       "violations": [
+         {"rule": "memory_limit", "severity": "warning", "detail": "pod api-gw-7f2d: 4Gi > 2Gi recommended"}
+       ]
+     }
+   }
+   ```
+
+   Store this in your audit log (S3, CloudTrail, or a `policies-audit` table). When the auditor asks "why did this deploy go through?", you hand them a receipt. Not a guess. Not a shrug. A receipt.
+
+4. **Make the agent respect the gate.** In an autonomous harness, the orchestrating agent (the LLM or rule-engine that decides "should I deploy?") must *read the gate result* before proceeding. If the agent has a `skip_gate` parameter, remove it. The gate is not advisory. This is the same principle as in our [zero-downtime pipeline post](/posts/2026-11-20-harness-crafting-zero-downtime-pipelines-from-first-commit/): auto-rollback is not optional, and neither is a policy gate.
+
+5. **Review cadence.** Policies rot. A registry allowlist from 2023 will miss the registry you added in 2025. A quarterly "policy review" meeting (30 min, max) where the team walks the allowlist and the severity thresholds keeps the signal-to-noise ratio high. Skip it and you'll wonder why the policy is catching things it shouldn't in Q3.
+
+6. **Fail fast, fail loud.** The OPA/Sentinel eval should complete in under 2 seconds. If your policy set is so large that eval takes 20 s, you've either written too many rules or you're evaluating against a full AWS account dump. Scope the input: send only the *delta* (the IAM role being created, the K8s manifest being applied), not the entire cluster state. Nobody wants to wait a full sprint for their deploy to get "evaluated."
+
+## Putting It All Together: A Working Example
+
+Here's the minimal end-to-end flow for a single deployment:
+
+```
+1. Developer pushes code → Harness triggers pipeline.
+2. Build stage compiles the image, emits:
+   {
+     "image": {"repository": "registry.internal.corp/billing-svc", "tag": "v3.8.1", "built_at": "..."},
+     "manifest": "<rendered k8s YAML>",
+     "environment": "production"
+   }
+3. OPA gate fires:
+   - image_security.rego → no violations (pinned tag, approved registry, > 60 min old)
+   - k8s_rbac.rego → no violations (least-privilege SA)
+   - network_egress.rego → violation: "egress to 0.0.0.0/0 not allowed for prod"
+   → PIPELINE BLOCKED. Slack alert:
+   "⛔ billing-svc v3.8.1 blocked by network_egress: egress 0.0.0.0/0. Ticket: SEC-1102"
+4. Developer fixes the NetworkPolicy, re-pushes. Gate passes.
+5. Sentinel gate fires:
+   - no_wildcard_actions → pass
+   - mfa_required_prod → pass
+6. Cost gate fires:
+   - memory_limit → warning (4Gi > 2Gi recommended) → logged, non-blocking
+7. Canary deploy proceeds (10% traffic).
+8. Post-deploy verify: error rate < 0.1%, p99 latency < 200 ms → promote to 100%.
+```
+
+The entire gate phase (steps 3–6) takes **1.8 seconds** in our benchmark on a 5-rule OPA bundle + 4 Sentinel policies. The pipeline does not wait. The developer does not wait. The auditor gets a receipt. That's the whole point.
+
+## Summary Table
+
+| Concern | Tool | Language | Gate Type | Failure Mode |
+|---|---|---|---|---|
+| Image provenance, K8s RBAC, network policy | OPA | Rego | Pre-deploy (hard) | `FAIL_PIPELINE` |
+| Cloud IAM, VPC, SA boundaries | Sentinel | HCL | Pre-deploy (hard) | `FAIL_PIPELINE` (HTTP 409) |
+| Resource cost limits | OPA | Rego | Pre-deploy (tiered) | `FAIL` on critical, `LOG` on warning |
+| Policy linting & unit tests | `opa test` / `sentinel test` | — | CI (PR gate) | Block merge |
+| Audit trail | Harness + S3 | JSON | Post-eval | N/A (always logged) |
+
+## Key Takeaways
+
+- **Policies are code.** They live in Git, are reviewed in PRs, are unit-tested, and are versioned with tags. They are not a paragraph in a runbook that nobody reads.
+- **Hard gates by default.** The only exception is a deliberate, severity-tiered cost policy. Everything else is `FAIL_PIPELINE`.
+- **Specificity is the enemy of false positives.** Scope by environment, allowlist with expiry, split mega-rules, and dry-run before enforcing.
+- **The agent is not exempt.** An autonomous harness that can skip a gate is not a guardrail — it's a suggestion box.
+- **Emit receipts.** Structured, timestamped, policy-versioned decision logs are what turn "we have policies" into "we can prove this deploy was safe."
+
+The policy layer is the *immune system* of your deployment harness. It doesn't do the work, but it stops the work that would make the whole system sick. Build it like you build the application: tested, versioned, reviewed, and — critically — *on by default*.

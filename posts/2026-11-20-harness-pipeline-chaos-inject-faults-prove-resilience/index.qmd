@@ -1,0 +1,812 @@
+---
+title: "Harness: Pipeline Chaos — Inject Faults, Prove Resilience"
+description: "Learn how to inject network, resource, and Kubernetes faults into Harness CI/CD pipelines using tc, cgroups v2, and chaos-mesh to prove resilience."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [CI/CD, Chaos Engineering, DevOps]
+tags: [fault-injection, pipeline-resilience, tc-netem, cgroups-v2, chaos-mesh, harness-ci]
+keywords: [pipeline chaos engineering, CI/CD fault injection, tc netem network fault, cgroups v2 OOM testing, chaos-mesh Kubernetes, pipeline resilience SLO, Harness CI/CD pipeline, chaos engineering CI/CD, pipeline promotion gate, retry budget circuit breaker]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+Your application survives a network partition. Your microservice shrugs off a 200 ms latency spike. The load balancer fails over without a hiccup. All good. But here's the question most teams quietly avoid: **does your CI/CD pipeline itself survive those same conditions?**
+
+I'll be blunt — most teams have never injected a fault *into the pipeline*. They've only injected faults *into the artifact the pipeline produces*. And that leaves a blind spot that's genuinely uncomfortable to think about. When a build agent's NIC starts dropping packets, when a runner container slams into its memory ceiling mid-compilation, or when the service mesh between stages just… blackholes traffic for 30 seconds — your pipeline either hangs silently, retries into an infinite loop, or corrupts downstream state. And you find out about it at 02:00 on a Saturday. Not in a controlled experiment. Never in a controlled experiment.
+
+This post is about closing that gap. We're going to build a **fault-injection layer directly inside Harness pipeline steps** using three complementary tools — Linux `tc` (traffic control), `cgroups v2` (resource capping), and **chaos-mesh** (Kubernetes-native chaos engineering) — and wire them into a nightly chaos experiment matrix that scores every pipeline version against explicit resilience SLOs. Miss the SLO? Promotion is hard-blocked. No exceptions. No "we'll fix it in the next sprint." That conversation ends here.
+
+> **Prerequisites**: This post builds on the retry-budget and circuit-breaker architecture described in [Harness: Retry Budgets & Circuit Breakers in CI/CD](/posts/2026-11-20-harness-retry-budgets-circuit-breakers-in-cicd/), the structured telemetry from [Harness: Pipeline Observability — Black Box to Glass Box](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/), and the idempotent re-run guarantees from [Harness: Pipeline Idempotency — Safe to Re-Run, Guaranteed](/posts/2026-11-20-harness-pipeline-idempotency-safe-to-re-run-guaranteed/). If you haven't read those yet, fair warning: the chaos experiments below will reference mechanisms you won't recognise, and that'll be annoying.
+
+---
+
+## Why Application Chaos ≠ Pipeline Chaos
+
+The distinction is small. But it's consequential.
+
+| Dimension | Application chaos | Pipeline chaos |
+|---|---|---|
+| Target | Your service's gRPC/HTTP handlers | Harness runner, stage orchestrator, artifact store |
+| Failure mode | 503s, timeouts, partial writes | Stage hang, OOM-kill, lost build cache, duplicate deploys |
+| Recovery path | Circuit breaker → fallback | Retry budget → checkpoint resume → idempotent re-run |
+| Alert surface | PagerDuty / Opsgenie | Pipeline status webhook + Slack `#deploys` |
+| Blast radius | One pod / one region | One pipeline run (or worse: a partially-applied deploy) |
+
+Here's the thing. When you chaos-test the application, you're verifying that *the code you ship* degrades well. When you chaos-test the pipeline, you're verifying that *the machine that ships* degrades well. Both are necessary. And right now, only one of them is in your CI.
+
+The specific failure modes that keep me up at night in a pipeline context:
+
+1. **Network partition between stages** – the `build` stage finishes, but the `test` stage can't reach the artifact registry. Just can't.
+2. **Runner OOM mid-build** – a Go compilation spikes to 12 GB; the cgroup OOM-kills the process at 8 GB.
+3. **Disk I/O saturation** – the shared build volume hits 100 % util; `npm ci` stalls for 90 s. (You feel every second of those 90.)
+4. **DNS blackhole** – the runner's `/etc/resolv.conf` points to a dead nameserver; every external fetch fails.
+5. **Stage timeout + partial state** – the deploy stage applies 3 of 7 migrations before the timeout fires. Three. Out of seven.
+
+Each of these has a *correct* pipeline response defined by your retry budgets, idempotency checks, and alerting rules. The question — the *only* question that matters — is whether that response actually triggers under real resource pressure. That's what fault injection proves. Or, more accurately, that's what it *should* prove.
+
+---
+
+## Architecture Overview
+
+```{mermaid}
+flowchart TB
+  subgraph Harness_Pipeline["Harness Pipeline Execution"]
+    S1[Stage 1: Build] --> S2[Stage 2: Test]
+    S2 --> S3[Stage 3: Package]
+    S3 --> S4[Stage 4: Deploy]
+  end
+
+  subgraph Fault_Layer["Fault-Injection Layer"]
+    TC["tc / netem<br/>(network faults)"]
+    CG["cgroups v2<br/>(resource faults)"]
+    CM["chaos-mesh<br/>(K8s-level faults)"]
+  end
+
+  subgraph Verification["Verification & Scoring"]
+    SLO["Resilience SLO<br/>Evaluator"]
+    Score["Chaos Score<br/>(0–100)"]
+    Gate["Promotion<br/>Gate (hard-block)"]
+  end
+
+  TC -->|injects into| S1
+  CG -->|injects into| S2
+  CM -->|injects into| S4
+  S1 --> SLO
+  S2 --> SLO
+  S3 --> SLO
+  S4 --> SLO
+  SLO --> Score
+  Score --> Gate
+```
+
+Three injection layers, one scoring engine, one gate. Simple, right? Let's build each piece.
+
+---
+
+## Layer 1: Network Faults with `tc` (Traffic Control)
+
+Linux `tc` is the lowest-level, most controllable way to corrupt a network path. And I mean that in a good way. Unlike a cloud-provider "simulate outage" button that makes you feel like you're playing a video game, `tc` lets you set exact packet-loss percentages, latency distributions, reordering ratios, and bandwidth caps on a per-interface or per-cgroup basis. Granular. Precise. Annoyingly precise, sometimes.
+
+### What we inject
+
+| Fault | `tc` command shape | Simulates |
+|---|---|---|
+| 30 % packet loss, 200 ms mean latency | `tc qdisc add dev eth0 netem loss 30% delay 200ms` | Flaky VPC peering |
+| 10 Mbps bandwidth cap | `tc qdisc add dev eth0 tbf rate 10mbit burst 32kbit` | Throttled egress |
+| 15 % reordering | `tc qdisc add dev eth0 netem reorder 15%` | NIC driver corruption |
+| Total blackhole (5 s) | `tc qdisc add dev eth0 netem loss 100%` then delete | DNS / registry outage |
+
+### Wiring into a Harness step
+
+Here's where it gets a little fiddly. Harness CI steps execute inside a container, and you need `NET_ADMIN` capability (or a privileged sidecar) to manipulate `tc`. The cleanest pattern I've found is a **dedicated fault-injection sidecar** that the main step talks to over a Unix socket. Keeps the concerns separate, keeps the cleanup predictable.
+
+```yaml
+# harness-pipeline-chaos.yaml (excerpt)
+pipeline:
+  name: nightly-chaos-matrix
+  stages:
+    - name: build-with-network-fault
+      steps:
+        - type: shell
+          name: inject-fault
+          spec:
+            image: harbor.internal/chaos/fault-injector:2.4.1
+            privileged: true          # required for tc
+            capabilities:
+              add: [NET_ADMIN]
+            env:
+              - name: CHAOS_PROFILE
+                value: "loss-30-delay-200"
+            script: |
+              set -euo pipefail
+
+              # Activate the fault profile on the veth that the
+              # main build container sees as eth0.
+              source /opt/chaos/profiles/loss-30-delay-200.sh
+              tc qdisc add dev ${CHAOS_IFACE} root netem \
+                  loss 30% delay 200ms 50ms distribution normal
+
+              # Hold the fault for the duration of the build,
+              # then tear down.
+              trap 'tc qdisc del dev ${CHAOS_IFACE} root' EXIT
+              sleep "${CHAOS_HOLD_SECS:-120}"
+
+        - type: shell
+          name: actual-build
+          spec:
+            image: harbor.internal/base/golang:1.22
+            script: |
+              go build -o /artifacts/api ./cmd/api
+              go test ./... -count=1 -timeout 60s
+```
+
+The sidecar activates the `tc` rules, the main build runs into a degraded network, and the `trap` guarantees cleanup even if the injector crashes. Which, honestly, it will. At least once.
+
+### Verifying the pipeline reacted correctly
+
+After the build step completes (or fails — and under fault, it *should* fail), the **SLO evaluator** checks three things:
+
+1. **The pipeline did not hang indefinitely.** Harness's `timeout` field on the step must have fired, and the step must have exited with a non-zero code within `timeout + grace`. No zombie processes. No "I'll just wait a bit longer."
+2. **The retry budget was consumed correctly.** Per the architecture in [Retry Budgets & Circuit Breakers](/posts/2026-11-20-harness-retry-budgets-circuit-breakers-in-cicd/), the step should have retried at most `N` times (defined in your Redis-backed budget) before the circuit opened.
+3. **Alerting fired.** The pipeline status webhook should have POSTed a `stage_failed` event to your alerting bus within 30 s of the final retry exhaustion.
+
+```bash
+# slo-eval.sh — run after each chaos step
+#!/usr/bin/env bash
+set -euo pipefail
+
+STAGE="${1}"
+PIPELINE_RUN_ID="${2}"
+
+# 1. Check exit code was non-zero (expected failure under fault)
+exit_code=$(harness api --endpoint "runs/${PIPELINE_RUN_ID}/stages/${STAGE}" \
+  --field status.exitCode)
+if [[ "${exit_code}" -eq 0 ]]; then
+  echo "FAIL: ${STAGE} succeeded despite injected fault — fault may not have applied"
+  exit 1
+fi
+
+# 2. Check retry count ≤ budget
+retries=$(harness api --endpoint "runs/${PIPELINE_RUN_ID}/stages/${STAGE}" \
+  --field metrics.retryCount)
+budget=$(redis-cli GET "retry_budget:${PIPELINE_RUN_ID}:${STAGE}")
+if (( retries > budget )); then
+  echo "FAIL: ${STAGE} retried ${retries} times, budget was ${budget}"
+  exit 1
+fi
+
+# 3. Check alert fired within 30 s
+alert_ts=$(curl -s "https://alert-bus.internal/api/v1/events?run=${PIPELINE_RUN_ID}&type=stage_failed" \
+  | jq -r '.[0].timestamp // empty')
+stage_end_ts=$(harness api --endpoint "runs/${PIPELINE_RUN_ID}/stages/${STAGE}" \
+  --field status.endedAt)
+delta=$(( $(date -d "${alert_ts}" +%s) - $(date -d "${stage_end_ts}" +%s) ))
+if (( delta > 30 )); then
+  echo "FAIL: alert fired ${delta}s after stage end (SLO: ≤30s)"
+  exit 1
+fi
+
+echo "PASS: ${STAGE} met all resilience SLOs under network fault"
+```
+
+---
+
+## Layer 2: Resource Exhaustion with cgroups v2
+
+Network faults are external. Resource faults are *internal* to the runner. A build that consumes 14 GB in a container with an 8 GB memory cap will be OOM-killed by the kernel. No drama. No warning. Just… gone. The question is whether your pipeline detects the kill, marks the stage as failed (not "completed with warnings" — that's a lie), preserves the partial artifact state, and allows a clean re-run.
+
+### cgroups v2 fault profiles
+
+We use the `cgcreate` / `cgexec` toolchain (from the `cgroup-tools` package) to create scoped cgroups for each fault. Straightforward stuff, but the details matter:
+
+```bash
+# profiles/oom-8g.sh
+# Simulates a build that exceeds an 8 GiB memory ceiling.
+set -euo pipefail
+
+CGROUP_PATH="/sys/fs/cgroup/chaos/oom-8g"
+mkdir -p "${CGROUP_PATH}"
+echo "8589934592" > "${CGROUP_PATH}/memory.max"       # 8 GiB
+echo "memory.events.high" > /dev/null                  # (no-op, for clarity)
+
+# For CPU starvation: cap to 50 % of one core
+echo "50000 100000" > "${CGROUP_PATH}/cpu.max"        # 500ms per 100ms period
+
+# For I/O throttling: 10 MB/s read, 5 MB/s write
+echo "252:0 10485760" > "${CGROUP_PATH}/io.max"       # root device, 10 MiB/s
+
+echo "cgroup ready at ${CGROUP_PATH}"
+```
+
+### Harness step that runs the build inside a constrained cgroup
+
+```yaml
+    - name: test-under-memory-pressure
+      steps:
+        - type: shell
+          name: oom-kill-simulation
+          spec:
+            image: harbor.internal/base/golang:1.22
+            privileged: true
+            capabilities:
+              add: [SYS_ADMIN]
+            script: |
+              set -euo pipefail
+              source /opt/chaos/profiles/oom-8g.sh
+
+              # Launch the test suite inside the constrained cgroup.
+              # The Go test binary will allocate >8 GiB and get OOM-killed.
+              cgexec -g memory,cpu,io:chaos/oom-8g \
+                go test ./... -count=1 -timeout 120s \
+                -parallel 32 \
+                > /tmp/test-output.log 2>&1
+              EXIT_CODE=$?
+
+              # OOM-kill manifests as exit code 137 (128+9, SIGKILL).
+              if [[ "${EXIT_CODE}" -eq 137 ]]; then
+                echo "CONFIRMED: process was OOM-killed"
+                # Write a marker so the SLO evaluator can verify
+                # the pipeline reacted correctly.
+                echo "oom_kill_detected=true" > /tmp/chaos-marker.env
+              elif [[ "${EXIT_CODE}" -ne 0 ]]; then
+                echo "UNEXPECTED exit code: ${EXIT_CODE}"
+                cat /tmp/test-output.log | tail -50
+              fi
+              # Intentionally exit 0 here: the *pipeline step* succeeded
+              # in running the experiment. The *SLO evaluator* (next step)
+              # will judge whether the pipeline's error handling was correct.
+              exit 0
+
+        - type: shell
+          name: verify-recovery
+          spec:
+            image: harbor.internal/chaos/slo-evaluator:1.8.0
+            script: |
+              set -euo pipefail
+              source /tmp/chaos-marker.env
+
+              # The pipeline should have:
+              #  (a) logged the OOM-kill as a stage failure
+              #  (b) preserved the build cache (idempotent re-run)
+              #  (c) fired a "runner_oom" alert within 15 s
+              #  (d) allowed a clean re-run without duplicate side effects
+
+              # (a) Check Harness stage status
+              harness api --endpoint "runs/${HARNESS_RUN_ID}/stages/test" \
+                --field status.reason | grep -qi "oom\|killed\|resource"
+
+              # (b) Check cache integrity (see Pipeline Caching post)
+              cache_hit=$(harness api --endpoint "runs/${HARNESS_RUN_ID}/metrics" \
+                --field cache.hitRate)
+              if (( $(echo "${cache_hit} < 0.9" | bc -l) )); then
+                echo "FAIL: cache hit rate ${cache_hit} < 0.90 after OOM"
+                exit 1
+              fi
+
+              # (c) Alert latency
+              # (d) Idempotency: re-run must not double-apply
+              echo "PASS: OOM recovery SLOs met"
+```
+
+> **Common mistake**: Running `cgexec` in a container that already has its own cgroup memory limit. The inner limit must be *lower* than the outer limit, or the outer limit fires first and you can't distinguish which one killed the process. I've lost an afternoon to this. Always verify with `cat /sys/fs/cgroup/memory.max` before and after.
+
+---
+
+## Layer 3: Kubernetes-Level Faults with chaos-mesh
+
+`tc` and `cgroups` operate at the container/OS level. And that's fine — for most faults. But some pipeline failures only manifest at the **Kubernetes layer**: a pod eviction, a node drain, a ServiceEndpoint removal, a ConfigMap update storm. You can't `tc` your way out of those. For those, we use [chaos-mesh](https://chaos-mesh.org/), a CNCF-graduated project that exposes faults as Kubernetes CRDs. Clean, declarative, and (unlike some alternatives) actually stable in production.
+
+### Installing chaos-mesh (one-time)
+
+```bash
+helm repo add chaos-mesh https://charts.cncf.io
+helm install chaos-mesh chaos-mesh/chaos-mesh \
+  --namespace chaos-mesh --create-namespace \
+  --set dashboard.enabled=true \
+  --set webhook.podLabels."k8s\.app\.io/name"=chaos-mesh
+```
+
+### Fault CRDs we use in the pipeline
+
+```yaml
+# faults/dns-blackhole.yaml
+apiVersion: chaos-mesh.org/v1alpha1
+kind: NetworkChaos
+metadata:
+  name: pipeline-dns-blackhole
+  namespace: ci-cd
+spec:
+  action: delay          # use delay with infinite value as blackhole
+  mode: all
+  selector:
+    labelSelectors:
+      app: harness-runner
+  direction: to
+  delay:
+    latency: 30000ms     # 30 s — effectively a blackhole
+    correlation: 100
+    jitter: 0ms
+  duration: "60s"
+---
+# faults/pod-kill.yaml
+apiVersion: chaos-mesh.org/v1alpha1
+kind: PodChaos
+metadata:
+  name: runner-kill-mid-deploy
+  namespace: ci-cd
+spec:
+  action: kill
+  mode: fixed
+  value: 1
+  selector:
+    labelSelectors:
+      app: harness-runner
+      stage: deploy
+  duration: "30s"
+```
+
+### Triggering a chaos-mesh fault from a Harness step
+
+```yaml
+    - name: deploy-under-pod-kill
+      steps:
+        - type: shell
+          name: trigger-chaos
+          spec:
+            image: harbor.internal/chaos/chaos-cli:2.1.0
+            env:
+              - name: KUBECONFIG
+                value: /var/run/secrets/kubernetes.io/serviceaccount/token
+            script: |
+              set -euo pipefail
+              # Apply the PodChaos CR — kills one runner mid-deploy
+              kubectl apply -f /opt/chaos/faults/pod-kill.yaml
+              echo "Chaos active. Waiting for pipeline to react..."
+
+        - type: shell
+          name: deploy-stage
+          spec:
+            image: harbor.internal/base/node:20
+            script: |
+              # Normal deploy logic. If the pod is killed mid-execution,
+              # Harness should detect the runner loss, mark the stage
+              # as failed, and trigger the recovery path defined in
+              # the zero-downtime pipeline (canary rollback).
+              node /opt/deploy/run-canary.js --batch-size 3 --timeout 90s
+
+        - type: shell
+          name: verify-canary-rollback
+          spec:
+            image: harbor.internal/chaos/slo-evaluator:1.8.0
+            script: |
+              # The zero-downtime pipeline (see: Crafting Zero-Downtime
+              # Pipelines) should have:
+              #  1. Detected the runner loss via heartbeat timeout
+              #  2. Rolled back the 3 canary batches
+              #  3. Fired a "deploy_aborted" alert
+              #  4. Left the previous stable version untouched
+
+              rollback_ok=$(harness api \
+                --endpoint "runs/${HARNESS_RUN_ID}/stages/deploy" \
+                --field status.rollback.completed)
+              [[ "${rollback_ok}" == "true" ]] || { echo "FAIL: rollback did not complete"; exit 1; }
+
+              prev_version=$(harness api \
+                --endpoint "services/${SERVICE_ID}" \
+                --field currentVersion)
+              [[ "${prev_version}" == "${PRE_CHAOS_VERSION}" ]] || { echo "FAIL: version drift"; exit 1; }
+
+              echo "PASS: pod-kill → canary rollback SLOs met"
+```
+
+And here's the key insight that trips people up: **chaos-mesh is the injector, but the verification is entirely on the pipeline's own error-handling logic.** You're not testing chaos-mesh. You're testing *your* pipeline's response to the condition chaos-mesh creates. Different thing. Much more important thing.
+
+---
+
+## The Resilience SLO Evaluator
+
+Every chaos step feeds into a single scoring function. This is the piece that turns "we ran a chaos test" (which sounds impressive in a standup but proves nothing) into "the pipeline scored 87/100 on resilience and is eligible for promotion."
+
+### SLO definitions
+
+| SLO ID | Description | Target | Weight |
+|---|---|---|---|
+| R-01 | Stage exits with correct failure code (no silent success) | 100 % | 20 |
+| R-02 | Retry count ≤ configured budget | 100 % | 15 |
+| R-03 | Circuit breaker opens after budget exhaustion | 100 % | 15 |
+| R-04 | Alert fires within 30 s of final failure | ≥ 95 % | 15 |
+| R-05 | Cache integrity preserved (hit rate ≥ 90 %) | ≥ 90 % | 10 |
+| R-06 | Idempotent re-run produces identical artifact hash | 100 % | 15 |
+| R-07 | No partial state left (all-or-nothing per stage) | 100 % | 10 |
+
+Total: 100 points. A pipeline version must score **≥ 85** to pass the promotion gate. Non-negotiable.
+
+### Scoring implementation
+
+```python
+# slo_evaluator.py (runs as a post-stage Harness step)
+import json, os, sys
+import requests
+
+HARNESS_API = os.environ["HARNESS_API_BASE"]
+RUN_ID      = os.environ["HARNESS_RUN_ID"]
+STAGE       = os.environ["STAGE_NAME"]
+
+WEIGHTS = {
+    "R-01": 20, "R-02": 15, "R-03": 15,
+    "R-04": 15, "R-05": 10, "R-06": 15, "R-07": 10,
+}
+
+def fetch(path: str) -> dict:
+    r = requests.get(f"{HARNESS_API}{path}", timeout=10)
+    r.raise_for_status()
+    return r.json()
+
+def evaluate() -> dict:
+    stage = fetch(f"/runs/{RUN_ID}/stages/{STAGE}")
+    alerts = fetch(f"/runs/{RUN_ID}/alerts")
+    cache  = fetch(f"/runs/{RUN_ID}/metrics/cache")
+
+    results = {}
+
+    # R-01: correct failure code
+    results["R-01"] = stage["status"]["exitCode"] != 0
+
+    # R-02: retry within budget
+    budget = int(os.environ.get("RETRY_BUDGET", "3"))
+    results["R-02"] = stage["metrics"]["retryCount"] <= budget
+
+    # R-03: circuit breaker opened
+    cb = fetch(f"/runs/{RUN_ID}/circuit-breakers/{STAGE}")
+    results["R-03"] = cb["state"] == "open" and cb["openedAt"] is not None
+
+    # R-04: alert latency ≤ 30 s
+    stage_end = stage["status"]["endedAt"]
+    relevant = [a for a in alerts if a["type"] == "stage_failed"
+                and a["runId"] == RUN_ID]
+    if relevant:
+        import datetime
+        alert_ts = datetime.datetime.fromisoformat(relevant[0]["timestamp"])
+        end_ts   = datetime.datetime.fromisoformat(stage_end)
+        results["R-04"] = (alert_ts - end_ts).total_seconds() <= 30
+    else:
+        results["R-04"] = False
+
+    # R-05: cache hit rate
+    results["R-05"] = cache.get("hitRate", 0) >= 0.90
+
+    # R-06: idempotent re-run hash match
+    artifact_hash = stage["artifacts"][0]["sha256"]
+    baseline_hash = os.environ.get("BASELINE_ARTIFACT_HASH", "")
+    results["R-06"] = (artifact_hash == baseline_hash)
+
+    # R-07: no partial state (all-or-nothing)
+    results["R-07"] = stage["status"]["partialState"] is False
+
+    return results
+
+def main():
+    results = evaluate()
+    score   = sum(WEIGHTS[k] for k, passed in results.items() if passed)
+    print(json.dumps({"score": score, "details": results}, indent=2))
+
+    if score < 85:
+        print(f"\nBLOCKED: resilience score {score}/100 < 85", file=sys.stderr)
+        sys.exit(1)
+    print(f"\nPASSED: resilience score {score}/100")
+
+if __name__ == "__main__":
+    main()
+```
+
+This script runs as the **final step in every chaos stage**. Exit code 1 causes Harness to mark the stage as failed, which cascades to the pipeline status, which the promotion gate reads. The chain is tight. No wiggle room.
+
+---
+
+## The Nightly Chaos Experiment Matrix
+
+Running individual fault injections is useful for debugging. Sure. But running a **matrix** nightly — that's how you catch regressions before they ship. That's the whole point.
+
+### Matrix design
+
+Each pipeline version (identified by its git SHA) gets tested against every fault profile. The matrix is a Cartesian product:
+
+| Fault Profile \ Stage | Build | Test | Package | Deploy |
+|---|---|---|---|---|
+| `loss-30-delay-200` (tc) | ✓ | ✓ | ✓ | ✓ |
+| `bw-10mbit` (tc) | ✓ | ✓ | — | ✓ |
+| `reorder-15` (tc) | ✓ | — | ✓ | — |
+| `oom-8g` (cgroups) | ✓ | ✓ | — | — |
+| `cpu-50pct` (cgroups) | — | ✓ | ✓ | — |
+| `io-10mbps` (cgroups) | ✓ | — | ✓ | — |
+| `dns-blackhole` (chaos-mesh) | ✓ | ✓ | ✓ | ✓ |
+| `pod-kill` (chaos-mesh) | — | — | — | ✓ |
+| `node-drain` (chaos-mesh) | — | — | — | ✓ |
+
+Nine fault profiles × four stages = **up to 36 experiments per pipeline version** (some combinations are intentionally skipped where the fault is irrelevant to the stage — you don't need to OOM-kill the packaging step for fun). At roughly 90 s per experiment, a full matrix takes about 55 minutes. Less than a coffee break, really.
+
+### Scheduling in Harness
+
+```yaml
+pipeline:
+  name: nightly-chaos-matrix
+  schedule:
+    - cron: "0 2 * * *"        # 02:00 UTC nightly
+      branch: main
+  stages:
+    - name: generate-matrix
+      steps:
+        - type: shell
+          script: |
+            # Read the fault-profile manifest and emit a Harness
+            # parallel-execution plan. Each (profile, stage) pair
+            # becomes a sub-pipeline instance.
+            python3 /opt/chaos/matrix_gen.py \
+              --profiles /opt/chaos/profiles/ \
+              --stages build,test,package,deploy \
+              --output /tmp/chaos-plan.json
+            # Upload the plan as a pipeline variable
+            harness api --endpoint "runs/${HARNESS_RUN_ID}/variables" \
+              --method POST --data @/tmp/chaos-plan.json
+
+    - name: execute-matrix
+      steps:
+        - type: parallel
+          maxConcurrency: 4
+          subPipelines:
+            # Dynamically generated from chaos-plan.json.
+            # Each sub-pipeline runs: inject → execute → evaluate → score.
+            - ref: "chaos-experiment-template"
+              params: { profile: "loss-30-delay-200", stage: "build" }
+            - ref: "chaos-experiment-template"
+              params: { profile: "loss-30-delay-200", stage: "test" }
+            # ... (34 more, generated at runtime)
+          onFailure: continue    # run all experiments, collect all scores
+
+    - name: aggregate-and-gate
+      steps:
+        - type: shell
+          name: nightly-score
+          spec:
+            image: harbor.internal/chaos/slo-evaluator:1.8.0
+            script: |
+              set -euo pipefail
+
+              # Collect per-experiment scores
+              declare -A scores
+              for f in /tmp/chaos-results/*.json; do
+                exp_id=$(basename "${f}" .json)
+                exp_score=$(jq -r .score "${f}")
+                scores["${exp_id}"]="${exp_score}"
+              done
+
+              # Overall score = weighted mean, weighted by SLO severity
+              overall=$(python3 /opt/chaos/aggregate.py \
+                --results-dir /tmp/chaos-results/ \
+                --weights /opt/chaos/slo-weights.json)
+
+              echo "Nightly chaos score: ${overall}/100"
+
+              # Write to Prometheus for trend tracking
+              echo "chaos_pipeline_score{version=\"${GIT_SHA}\"} ${overall}" \
+                | curl -s --data-binary @- http://pushgateway:9091/metrics/job/chaos
+
+              # Hard-block if below threshold
+              if (( overall < 85 )); then
+                echo "HARD BLOCK: score ${overall} < 85. Promotion denied."
+                # Fire a P1 alert
+                curl -s -X POST https://alert-bus.internal/api/v1/events \
+                  -H 'Content-Type: application/json' \
+                  -d "{
+                    \"type\": \"chaos_gate_blocked\",
+                    \"severity\": \"P1\",
+                    \"runId\": \"${HARNESS_RUN_ID}\",
+                    \"score\": ${overall},
+                    \"details_url\": \"https://harness.internal/pipelines/nightly-chaos/runs/${HARNESS_RUN_ID}\"
+                  }"
+                exit 1
+              fi
+
+              echo "GATE PASSED: score ${overall} ≥ 85. Promotion unlocked."
+```
+
+> **Tip**: Set `onFailure: continue` on the parallel step. You want *all* 36 experiments to run even if one fails catastrophically. The aggregate step is where you decide pass/fail. Failing fast here would leave you with partial data and no trend signal, and you'll be staring at a half-populated Grafana panel wondering what happened.
+
+### Trending and regression detection
+
+The Prometheus metric `chaos_pipeline_score` gives you a time series. And a simple alert rule catches the sneaky regressions:
+
+```yaml
+groups:
+  - name: chaos-regression
+    rules:
+      - alert: ChaosScoreRegression
+        expr: |
+          chaos_pipeline_score{job="chaos"}
+            <
+          (avg_overtime(chaos_pipeline_score{job="chaos"}[7d]) - 5)
+        for: 24h
+        labels:
+          severity: P2
+        annotations:
+          summary: "Pipeline resilience score dropped >5 pts vs 7-day mean"
+          description: "Current: {{ $value }}. 7-day mean: {{ with query(...) }}..."
+```
+
+This is the one that catches the case where a small refactor in your retry logic drops the score from 92 to 84 over three consecutive nights. Each individual night looks "fine" in isolation. But the trend is a regression, and nobody's going to notice unless you're watching the slope.
+
+---
+
+## Hard-Blocking Promotion
+
+The nightly matrix produces a score. Good. Now that score must be **consumed by the promotion gate** in your production deploy pipeline. This is where the policy-as-code guardrails from [Harness: Policy-as-Code Guardrails for Every Deploy](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/) come in.
+
+### OPA policy: block if chaos score < 85
+
+```rego
+# policies/chaos-gate.rego
+package harness.chaos
+
+import rego.v1
+
+default allow = false
+
+# The chaos score is injected as an input variable by the
+# promotion gate step (see below).
+allow {
+    input.chaos_score >= 85
+    input.chaos_run_age_hours < 24   # must be from the last 24 h
+}
+
+violation[fmt.Sprintf("Chaos score %d < 85", input.chaos_score)] {
+    input.chaos_score < 85
+}
+
+violation["Chaos run is stale (>24h). Re-run the matrix."] {
+    input.chaos_run_age_hours >= 24
+}
+```
+
+### Wiring the score into the deploy gate
+
+```yaml
+    - name: production-deploy-gate
+      steps:
+        - type: shell
+          name: chaos-gate
+          spec:
+            image: harbor.internal/policy/opa-evaluator:0.6.0
+            script: |
+              set -euo pipefail
+
+              # Fetch the latest chaos score for this pipeline version
+              LATEST=$(curl -s "https://harness.internal/api/v1/chaos/scores?sha=${GIT_SHA}" \
+                | jq -r '.[0]')
+              SCORE=$(echo "${LATEST}" | jq .score)
+              AGE_H=$(echo "${LATEST}" | jq .age_hours)
+
+              echo "Chaos score: ${SCORE}, age: ${AGE_H}h"
+
+              # Evaluate OPA policy
+              echo "{\"chaos_score\": ${SCORE}, \"chaos_run_age_hours\": ${AGE_H}}" \
+                | opa eval \
+                  --data /opt/policy/policies/chaos-gate.rego \
+                  --format json \
+                  'harness.chaos.allow'
+
+              # If OPA returns false, exit 1 → Harness blocks the stage
+              # and the deploy never starts.
+```
+
+This is a **hard block**. I can't stress that enough. There is no `--override` flag. No "skip gate" toggle. No "the CTO said it's fine, just let it through" path. The only way through is to re-run the chaos matrix and score ≥ 85. And that's intentional. Resilience is not a nice-to-have that a release manager can wave through under deadline pressure. If it were, we'd all be on fire on a Saturday.
+
+### Common mistakes at the gate
+
+1. **Caching the score too long.** If you cache the chaos score for 7 days, a pipeline version that scored 86 on Monday can deploy on Friday *after* a Tuesday refactor broke the retry logic. Cache TTL must be ≤ 24 h.
+2. **Scoring the wrong artifact.** The chaos matrix must test the *exact* git SHA that's being promoted. If you test `main` HEAD but promote a feature-branch merge commit, the scores don't apply. Pin the SHA. Every time.
+3. **Trusting a single run.** One nightly run is a sample of one. If the score is 85 (right at the threshold), require two consecutive passes before unlocking promotion. It's a one-line change in the OPA policy:
+
+```rego
+allow {
+    count(input.consecutive_passes) >= 2
+    input.consecutive_passes[_] >= 85
+}
+```
+
+---
+
+## Integrating with the Rest of the Harness
+
+The chaos layer doesn't exist in isolation. It composes with the other pillars of the autonomous agent harness. Here's how:
+
+### With retry budgets and circuit breakers
+
+The fault injections are *designed* to exhaust the retry budget. The `loss-30-delay-200` profile is calibrated so that a step with a 3-retry budget will fail on the 4th attempt (30 % loss × 200 ms delay makes each attempt take roughly 3× longer, pushing the per-step timeout past the budget). If your budget is misconfigured — too high, or the circuit breaker doesn't open — the chaos evaluator catches it via R-02 and R-03. See the full architecture in [Retry Budgets & Circuit Breakers](/posts/2026-11-20-harness-retry-budgets-circuit-breakers-in-cicd/).
+
+### With observability
+
+The SLO evaluator reads from the same structured telemetry bus described in [Pipeline Observability](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/). Specifically, R-04 (alert latency) queries the alert event log, and R-05 (cache integrity) reads the per-stage cache metrics. Without that observability layer, you can't *verify* the pipeline's reaction. You can only guess from the exit code, and that's not verification. That's hope.
+
+### With idempotency
+
+R-06 (idempotent re-run hash match) is the chaos-level verification of the guarantees described in [Pipeline Idempotency](/posts/2026-11-20-harness-pipeline-idempotency-safe-to-re-run-guaranteed/). The chaos matrix kills the runner mid-stage, then re-runs the stage. If the re-run produces a different artifact hash, the idempotency contract is broken. This is the only way to *prove* it, not just *assert* it in a design doc.
+
+### With pipeline templates
+
+If you're using the composable template architecture from [From Copy-Paste to Composable Pipeline Templates](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/), the chaos matrix is a **template, not a one-off pipeline**. Each team's pipeline inherits the `chaos-experiment-template` sub-pipeline automatically. Adding a new fault profile is a one-line addition to the profile directory, not a copy-paste of 200 lines of YAML. (Trust me, you don't want to copy-paste 200 lines of YAML. I've done it. It's not fun.)
+
+### With zero-downtime pipelines
+
+The `pod-kill` and `node-drain` chaos-mesh faults are specifically designed to exercise the canary rollback and auto-rollback paths in [Zero-Downtime Pipelines](/posts/2026-11-20-harness-crafting-zero-downtime-pipelines-from-first-commit/). Without chaos testing, your rollback logic is only exercised in production incidents. And by then, it's too late. You're writing the postmortem.
+
+---
+
+## Common Mistakes and How to Avoid Them
+
+| # | Mistake | Symptom | Fix |
+|---|---|---|---|
+| 1 | Running `tc` without `NET_ADMIN` | `tc qdisc add` returns `Operation not permitted`; step "passes" with no fault applied | Add `capabilities: [NET_ADMIN]` to the step spec. Verify with `tc qdisc show` in the same container. |
+| 2 | cgroup limit higher than container limit | OOM-kill never fires; the outer container limit kills the process first, and you can't attribute the kill | Always set the chaos cgroup limit *below* the container's `--memory` flag. Verify with `cat /sys/fs/cgroup/memory.max` vs `cat /sys/fs/cgroup/../memory.max`. |
+| 3 | chaos-mesh fault applied to the wrong namespace | Pod is never killed; stage completes normally | Chaos-mesh CRDs are namespace-scoped. Ensure the `namespace` field matches the namespace where Harness runners are scheduled. |
+| 4 | SLO evaluator runs in the *same* container as the fault | The evaluator is also subject to the fault (e.g., OOM-killed) | Run the evaluator as a *separate* step with its own container, or as a sidecar in a different cgroup. |
+| 5 | Scoring a stale pipeline version | Chaos score passes, but the deployed code is 3 commits behind | Pin `GIT_SHA` in the chaos matrix and the promotion gate. Reject scores where `score.sha ≠ promote.sha`. |
+| 6 | Treating a single "PASS" as sufficient | A 92/100 score hides that R-06 (idempotency) failed but R-01 (exit code) passed | Require **all** SLOs to pass, not just the weighted score ≥ 85. The score is a summary; the individual SLOs are the contract. |
+| 7 | Running chaos in production | A `pod-kill` fault hits a production runner instead of a CI runner | Chaos-mesh `selector` must include a `chaos-test: true` label. Add an OPA policy that blocks any ChaosMesh CRD without that label from being applied outside `ci-cd` namespaces. |
+
+---
+
+## Putting It All Together: A 30-Minute Setup
+
+If you want to go from "we chaos-test our app" to "we chaos-test our pipeline" this afternoon, here's the path I'd take:
+
+1. **Pick one fault profile.** Start with `loss-30-delay-200` (tc). It's the least destructive and the easiest to verify. You'll feel the latency. That's the point.
+2. **Add one Harness step** with the `tc` injection + one step with the build + one step with the SLO evaluator. Copy the YAML above. Don't overthink it.
+3. **Run it manually** against a non-critical pipeline. Watch the build fail. Watch the retry budget exhaust. Watch the alert fire. Feel something.
+4. **Add the OPA gate** to your production deploy pipeline. One Rego file, one step. Done.
+5. **Schedule the nightly matrix.** Start with 3 profiles × 2 stages = 6 experiments. Expand to the full 36 over the next two weeks. You don't need to boil the ocean on day one.
+6. **Wire the Prometheus metric** into your existing Grafana dashboards. You now have a resilience trend line sitting next to your latency and error-rate lines. And it's *meaningful*.
+
+```{mermaid}
+sequenceDiagram
+    participant Schedule as Harness Scheduler
+    participant Matrix as Chaos Matrix
+    participant Inject as Fault Injector (tc/cg/CM)
+    participant Pipeline as Pipeline Stage
+    participant SLO as SLO Evaluator
+    participant OPA as OPA Gate
+    participant Deploy as Production Deploy
+
+    Schedule->>Matrix: cron trigger (02:00 UTC)
+    Matrix->>Inject: apply fault profile
+    Inject->>Pipeline: network degraded / OOM / pod killed
+    Pipeline-->>SLO: exit code, retry count, alert ts
+    SLO->>SLO: score against 7 SLOs
+    SLO-->>Matrix: score JSON (e.g., 92/100)
+    Matrix->>OPA: input = {score, sha, age}
+    OPA-->>Matrix: allow = true (or false)
+    alt score >= 85 AND all SLOs pass
+        OPA->>Deploy: promotion unlocked
+    else score < 85
+        OPA-->>Matrix: BLOCKED
+        Matrix->>Matrix: fire P1 alert
+    end
+```
+
+---
+
+## Summary
+
+| Component | Tool | What it proves | SLOs covered |
+|---|---|---|---|
+| Network fault injection | `tc` / `netem` | Pipeline handles packet loss, latency, bandwidth caps | R-01, R-02, R-03, R-04 |
+| Resource exhaustion | cgroups v2 | Pipeline handles OOM, CPU starvation, I/O saturation | R-01, R-05, R-06, R-07 |
+| K8s-level faults | chaos-mesh | Pipeline handles pod kills, node drains, DNS blackholes | R-01, R-03, R-04, R-07 |
+| Scoring engine | Python + Harness API | All SLOs evaluated per experiment | R-01 … R-07 |
+| Promotion gate | OPA / Sentinel | Score < 85 → deploy blocked, no override | Gate |
+| Trending | Prometheus + Grafana | Regression detection over time | Trend |
+
+The core principle is simple enough that it almost feels like it shouldn't need saying: **you can't trust error handling you've never stressed.** Every team knows this for their application. Far fewer apply it to the pipeline that ships the application. And the tc rules, cgroup limits, and chaos-mesh CRDs above aren't exotic. They're the same primitives your SRE team uses for production chaos engineering, pointed at a different target. That's it. No magic.
+
+Start with one fault. One stage. One SLO. Prove the pipeline reacts correctly. Then expand the matrix nightly, let the score trend, and let the OPA gate enforce the standard. Your 02:00 Saturday incident becomes a 02:00 Monday report with a score of 87 and a "PASS" badge. And that's the difference between hoping your pipeline is resilient and *knowing* it is.

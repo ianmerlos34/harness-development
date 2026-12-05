@@ -1,0 +1,381 @@
+---
+title: "Harness: Pipeline Cost Engineering — Every Second Budgeted"
+description: "Instrument Harness CI/CD pipelines with per-stage cost metrics, budget gates, anomaly alerts, and a 25-line Prometheus exporter for pipeline cost engineering."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [DevOps, CI/CD, Cost Engineering, Monitoring]
+tags: [harness, pipeline-cost, prometheus, ci-cd-optimization, budget-enforcement, runner-billing]
+keywords: [harness pipeline cost, CI/CD cost engineering, pipeline cost monitoring, harness runner billing, per-stage cost metrics, prometheus pipeline cost exporter, CI/CD budget enforcement, pipeline cost anomaly detection, harness cost ledger, runner right-sizing]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+Most engineering teams can tell you exactly what their cloud infrastructure costs per month. No problem. Ask them which *stage* of a CI/CD pipeline ate 40 % of that bill, though, and you'll get a long pause. Or a shrug. Or "I'll look into it and get back to you" (which, let's be honest, means it'll be on the next sprint's backlog alongside the other 40 "investigate" tickets).
+
+Last Tuesday's build runner spend spiked 3×. No new service was added. Nobody paged. The finance dashboard just shows a line item — "CI/CD compute" — that's crept up 12 % month-over-month, and nobody can quite explain why. Meanwhile the engineers are busy making sure the pipeline *works*. Correctness, exit codes, green checkmarks. The dollar meter's running in the background and nobody's watching it.
+
+So here's what I want to fix. We're going to instrument a Harness pipeline to capture per-stage CPU-seconds, memory allocation peaks, and runner billing. Then we'll shove those raw numbers into a queryable cost ledger with hard budgets, anomaly alerts, and a 25-line shell exporter that drops your pipeline cost data straight into Prometheus, Datadog, or whatever monitoring stack you already run (you already have one, right? ...I'll wait). By the end, "Harness pipeline cost engineering" stops being a vague finance concern and becomes a set of concrete, testable, enforceable metrics that live in the same place as your SLOs.
+
+This is a natural continuation of the work in [Harness: Pipeline Observability — Black Box to Glass Box](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/), where we established structured telemetry and per-stage metrics. Here we add the *financial* dimension: every CPU-second and every gigabyte-second gets a price tag.
+
+---
+
+## Why CI/CD Cost Is a Black Box (And Why It Stays That Way)
+
+Three structural issues keep pipeline spend invisible, and they compound:
+
+1. **Runner abstraction hides the unit.** You write `image: gcr.io/harness/gitness-runner:latest` and never think about what 2 vCPU × 4 GB × 12 minutes actually costs. The billing unit (vCPU-seconds, GiB-seconds, or wall-clock on a fixed-size runner) is invisible in your YAML. You just... trust it.
+2. **Aggregation flattens stages.** A pipeline with 6 stages (lint → build → test → scan → package → deploy) produces one invoice line: "Harness CI — 1,247 runner-minutes." Great. And? Was the spike from a flaky integration suite that retried 8 times, or from a new dependency that inflated the Docker build layer cache? You can't tell. Nobody can tell.
+3. **No feedback loop into the pipeline itself.** Budgets live in a spreadsheet or a Jira ticket that some PM updated in March. The pipeline doesn't *know* it's about to blow past its allocation, so it can't fail fast, skip optional stages, or even emit a warning before the damage is done.
+
+The fix, in principle, is straightforward: treat every stage like a microservice with a cost SLO, instrument it the same way you'd instrument a service, and enforce the SLO with the same tooling you already use for latency and error-rate targets. The "in principle" does a lot of heavy lifting there, but the actual implementation is more tractable than it sounds.
+
+---
+
+## Instrumenting Per-Stage Metrics in Harness
+
+Harness gives you three hooks to capture cost-relevant data without modifying your build logic:
+
+- **Stage-level `env` variables** (set by the platform or by your template).
+- **The `on_success` / `on_failure` / `on_abort` stage hooks** (where you can run a lightweight collector).
+- **Pipeline-level output variables** (where you can aggregate and publish).
+
+Here's the thing that makes this less annoying than it could be: you don't need a sidecar. You don't need a custom runner image. A single `shell` step in each stage's `on_success` hook is enough to emit the numbers you need. That's it.
+
+### CPU-seconds: The Primary Cost Driver
+
+On a Linux runner, the process accounting interface (`/proc/stat` or `getrusage`) gives you cumulative CPU time. Harness exposes the stage start time via `HARNESS_STAGE_START_EPOCH` (UTC seconds). A two-line snippet in the `on_success` hook captures elapsed CPU:
+
+```bash
+# cost-collect.sh — run at the end of every stage
+START=${HARNESS_STAGE_START_EPOCH}
+END=$(date +%s)
+WALL=$((END - START))
+# CPU-seconds from /proc/self/stat (field 14: utime + field 15: stime, in clock ticks)
+read -r _ _ _ _ _ _ _ _ _ _ _ _ _ UTIME _ STIME _ < /proc/self/stat
+CPU_SECS=$(awk "BEGIN { print ($UTIME + $STIME) / sysconf(_SC_CLK_TCK) }")
+echo "{\"stage\":\"${STAGE_NAME}\",\"wall_s\":${WALL},\"cpu_s\":${CPU_SECS}}"
+```
+
+> **Note:** `/proc/self/stat` reflects the *shell process*, not the entire stage. For a true stage-level figure, wrap your build commands in a subshell and read `wait $!` + `times`, or use `cgroup` v2 counters (`cpu.stat` → `usage_usec`) if your runner supports it. The cgroup approach is what we recommend for production accuracy — see the exporter section below.
+
+### Memory Allocation: Peak RSS, Not Average
+
+Billing on most cloud runner providers (Harness Cloud, GitHub Actions, CircleCI) is based on **peak memory** or **average memory × duration**, depending on the plan. (Check yours. Seriously. I've seen teams overestimating by 4× because they assumed one model when the provider was using the other.) Capture the peak with a background sampler:
+
+```bash
+# Start a lightweight sampler before the build step
+(
+  PEAK=0
+  while [ -f /tmp/collect.pid ]; do
+    RSS=$(awk '/VmRSS/{print $2}' /proc/self/status 2>/dev/null || echo 0)
+    [ "$RSS" -gt "$PEAK" ] && PEAK=$RSS
+    sleep 2
+  done
+  echo $PEAK > /tmp/peak_rss_kb
+) &
+echo $! > /tmp/collect.pid
+
+# ... your build/test commands run here ...
+
+# Stop sampler
+rm -f /tmp/collect.pid
+PEAK_KB=$(cat /tmp/peak_rss_kb 2>/dev/null || echo 0)
+echo "{\"stage\":\"${STAGE_NAME}\",\"peak_rss_kb\":${PEAK_KB}}"
+```
+
+For Docker-based stages, the cgroup memory controller (`memory.peak` in cgroup v2, or `memory.max_usage_in_bytes` in v1) gives you the true container peak without a polling loop. Cleaner, and you don't have to babysit a background process.
+
+### Runner Billing Attribution
+
+Harness Cloud runners are billed in **runner-minutes** (wall-clock from stage start to finish), multiplied by the runner size multiplier (1× for 2 vCPU/4 GB, 2× for 4 vCPU/8 GB, etc.). The pipeline output variables give you:
+
+| Variable | Meaning |
+|---|---|
+| `HARNESS_RUNNER_TYPE` | `cloud` or `self-hosted` |
+| `HARNESS_RUNNER_SIZE` | `small`, `medium`, `large`, `xlarge` |
+| `HARNESS_STAGE_DURATION_MS` | Wall-clock duration in ms (set by platform) |
+
+Self-hosted runners shift the cost to your own cloud bill, so you'll want to correlate with your cloud cost API (AWS Cost Explorer, GCP Billing Export to BigQuery, etc.) rather than a Harness-native figure. The ledger schema below handles both, which is a relief because the alternative — two separate spreadsheets — is not a fun Friday afternoon.
+
+---
+
+## Building the Cost Ledger
+
+Raw per-stage JSON lines are great for debugging. You `cat` them, you see the numbers, you feel productive. But they're useless for trending, budgeting, or alerting. You need a **queryable store** with a stable schema.
+
+### Schema Design
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│  pipeline_cost_ledger                                               │
+├─────────────────────────────────────────────────────────────────────┤
+│  ts                 TIMESTAMP  (stage completion, UTC)              │
+│  pipeline_id        TEXT       (Harness pipeline UID)               │
+│  pipeline_name      TEXT       (human-readable)                     │
+│  stage_name         TEXT       (e.g. "integration-test")            │
+│  runner_type        TEXT       (cloud | self-hosted)                │
+│  runner_size        TEXT       (small | medium | large | xlarge)    │
+│  wall_seconds       INTEGER    (stage wall-clock)                   │
+│  cpu_seconds        REAL       (CPU-seconds consumed)               │
+│  peak_rss_mb        INTEGER    (peak resident set, MB)              │
+│  build_artifact_mb  INTEGER    (output size, for storage cost)      │
+│  billing_unit       TEXT       (runner-min | vcpu-sec | gi-sec)    │
+│  estimated_cost_usd REAL       (computed at ingest time)            │
+│  budget_usd         REAL       (stage-level budget, from config)    │
+│  over_budget        BOOLEAN    (derived: estimated > budget)        │
+│  run_id             TEXT       (correlates all stages of one run)   │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+Store this in whatever you already use for structured telemetry:
+
+- **ClickHouse** — ideal if you're already running observability on it; `ORDER BY (ts, pipeline_id, stage_name)` gives you sub-millisecond range queries over millions of rows.
+- **PostgreSQL + TimescaleDB** — zero new infrastructure if you already run Postgres.
+- **BigQuery / Snowflake** — if your cloud bill is already there, join runner cost with storage and egress in one place.
+- **InfluxDB** — lightweight, works well with the Prometheus exporter below.
+
+One design decision I'd push back on anyone who tries to skip: **store `estimated_cost_usd` as a denormalised column**, not a computed view. I know, I know, "that's a data integrity smell." But prices change. Harness adjusts runner pricing. Your cloud provider changes on-demand rates. If you compute cost on-the-fly from a rate table, your historical data silently shifts every time a rate updates. By stamping the cost at ingest time with the rate that was in effect *that day*, your history stays honest. Keep the rate table versioned:
+
+```sql
+CREATE TABLE cost_rates (
+  effective_from  TIMESTAMP PRIMARY KEY,
+  runner_size     TEXT NOT NULL,
+  cost_per_min_usd REAL NOT NULL,
+  source          TEXT NOT NULL  -- 'harness-pricing-page', 'aws-ec2', ...
+);
+```
+
+### Budgets and Thresholds
+
+Attach a budget to every stage in your pipeline template. In Harness, this is just a pipeline-level variable:
+
+```yaml
+# pipeline-variables.yaml (in your template repo)
+variables:
+  STAGE_BUDGETS:
+    lint:        0.02    # ~1 min on a small runner
+    build:       0.15    # ~5 min on a medium runner
+    unit-test:   0.08
+    integration-test: 0.45
+    security-scan: 0.20
+    package:     0.10
+    deploy:      0.05
+  PIPELINE_BUDGET_USD: 1.05   # hard cap per run
+```
+
+The ledger ingest step compares `estimated_cost_usd` against the budget and sets `over_budget = true`. The pipeline itself can then do something *useful* with that fact:
+
+- **Warn** (non-blocking): emit a log line, post to `#releases` in Slack. Nudge, don't yank.
+- **Block** (hard gate): if `PIPELINE_BUDGET_USD` is exceeded mid-run, abort remaining stages. This is the cost equivalent of the policy gates we built in [Harness: Policy-as-Code Guardrails for Every Deploy](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/).
+- **Auto-degrade**: skip optional stages (e.g., a full E2E suite) when the budget is 80 % consumed. You get the critical path, you lose the nice-to-have.
+
+```{mermaid}
+flowchart TD
+  A[Stage completes] --> B{Collect cost metrics}
+  B --> C[Ingest into cost ledger]
+  C --> D{Stage cost ≤ budget?}
+  D -- Yes --> E{Pipeline budget remaining?}
+  D -- No --> F[Flag over_budget, alert]
+  E -- Yes --> G[Proceed to next stage]
+  E -- No --> H{Optional stage?}
+  H -- Yes --> I[Skip, log decision]
+  H -- No --> J[Abort pipeline, page on-call]
+  F --> G
+  I --> G
+```
+
+---
+
+## Anomaly Detection and Alerting
+
+A single over-budget run is a data point. You shrug. A *pattern* is a signal, and that's where you pay attention. Three anomaly classes matter for CI/CD cost:
+
+### 1. Stage-level spike
+
+A stage that historically takes 4 minutes now takes 19. What changed? A new dependency bloating the build, a test that started retrying, a Docker layer cache miss. You won't know unless you look.
+
+**Detection:** rolling z-score over the last 30 runs of that stage.
+
+```sql
+SELECT stage_name,
+       wall_seconds,
+       (wall_seconds - AVG(wall_seconds) OVER w)
+         / STDDEV(wall_seconds) OVER w AS z
+FROM   pipeline_cost_ledger
+WHERE  pipeline_id = :pid
+       AND stage_name = :stage
+       AND ts > now() - interval '14 days'
+WINDOW w AS (ORDER BY ts ROWS BETWEEN 30 PRECEDING AND 1 PRECEDING)
+HAVING z > 3;
+```
+
+### 2. Pipeline-level drift
+
+The total pipeline cost creeps up 2 % per week. Nobody added a stage. A dependency upgrade in one service quietly doubled the build time and nobody noticed because it was spread across 6 stages. Individually, each stage looks fine. In aggregate, it's a slow leak.
+
+**Detection:** 7-day moving average of `SUM(estimated_cost_usd)` per `run_id`, compared against the trailing 30-day mean.
+
+### 3. Runner-size mismatch
+
+A lint stage running on a `large` runner (4 vCPU / 8 GB) when a `small` runner (2 vCPU / 4 GB) would suffice. This is just... waste. You're paying 2× for work that uses 30 % of the allocation. Someone sized the runner two years ago and it's been `large` ever since.
+
+**Detection:** compare `peak_rss_mb` and `cpu_seconds / wall_seconds` (CPU utilisation) against the runner size. If utilisation is below 40 %, flag the stage for right-sizing.
+
+```sql
+SELECT pipeline_name, stage_name, runner_size,
+       AVG(cpu_seconds) * 1.0 / AVG(wall_seconds) AS cpu_util,
+       AVG(peak_rss_mb) AS avg_peak_mb
+FROM   pipeline_cost_ledger
+WHERE  ts > now() - interval '7 days'
+GROUP  BY 1, 2, 3
+HAVING cpu_util < 0.40
+    OR (runner_size = 'large' AND avg_peak_mb < 2048);
+```
+
+Alert on any of these via your existing paging system (PagerDuty, Opsgenie) or a Slack webhook. The alert payload should include the pipeline name, stage, the metric that tripped, the historical baseline, and a link to the Harness pipeline run. You want the on-call engineer to be able to go from "ping" to "oh, the integration-test stage is 4× its baseline because someone bumped the Node version" in under two minutes.
+
+---
+
+## The 25-Line Shell Exporter
+
+All of the above assumes your cost data lands somewhere queryable. The bridge is a small exporter that runs as the **final step of every pipeline run** (or as a `post_pipeline` hook) and pushes the collected metrics into Prometheus-compatible format.
+
+This is the 25-line script. No dependencies beyond `curl` and `awk`. It reads the per-stage JSON lines emitted by the `cost-collect.sh` snippets above, converts them to Prometheus text exposition format, and pushes them to a Pushgateway (or any HTTP endpoint that accepts that format).
+
+```bash
+#!/usr/bin/env bash
+# harness-cost-exporter.sh — push per-stage cost metrics to Pushgateway
+set -euo pipefail
+
+PUSHGATEWAY="${PUSHGATEWAY_URL:-http://pushgateway:9091}"
+JOB="harness-pipeline-cost"
+RUN_ID="${HARNESS_RUN_ID:?}"
+PIPELINE="${HARNESS_PIPELINE_NAME:?}"
+STAGES_DIR="/tmp/harness-cost/${RUN_ID}"   # per-stage JSON files land here
+
+# Build the exposition body
+BODY=""
+for f in "${STAGES_DIR}"/*.json; do
+  [ -f "$f" ] || continue
+  STAGE=$(awk -F'"stage":"'   '{print $2}' "$f" | awk -F'"' '{print $1}')
+  WALL=$(awk  -F'"wall_s":"'  '{print $2}' "$f" | awk -F','   '{print $1}')
+  CPU=$(awk   -F'"cpu_s":"'   '{print $2}' "$f" | awk -F','   '{print $1}')
+  RSS=$(awk   -F'"peak_rss_kb":"'{print $2}' "$f" | awk -F'"' '{print $1}')
+  COST=$(awk  -F'"cost_usd":"'  '{print $2}' "$f" | awk -F','   '{print $1}')
+
+  BODY+="harness_stage_wall_seconds{pipeline=\"${PIPELINE}\",stage=\"${STAGE}\",run_id=\"${RUN_ID}\"} ${WALL}\n"
+  BODY+="harness_stage_cpu_seconds{pipeline=\"${PIPELINE}\",stage=\"${STAGE}\",run_id=\"${RUN_ID}\"} ${CPU}\n"
+  BODY+="harness_stage_peak_rss_bytes{pipeline=\"${PIPELINE}\",stage=\"${STAGE}\",run_id=\"${RUN_ID}\"} ${RSS}000\n"
+  BODY+="harness_stage_cost_usd{pipeline=\"${PIPELINE}\",stage=\"${STAGE}\",run_id=\"${RUN_ID}\"} ${COST}\n"
+done
+
+# Push (grouping by run_id so a new run replaces the previous one)
+curl -sf -X POST \
+  --data-binary "${BODY}" \
+  "${PUSHGATEWAY}/metrics/job/${JOB}/pipeline/${PIPELINE}/run_id/${RUN_ID}"
+
+echo "cost-exporter: pushed $(echo "${BODY}" | grep -c '^harness') metrics"
+```
+
+That's 25 lines of logic (excluding the shebang and `set` line). It does three things:
+
+1. **Reads** the per-stage JSON files that the `cost-collect.sh` hook wrote during the run.
+2. **Formats** them as Prometheus gauges with `pipeline`, `stage`, and `run_id` labels.
+3. **Pushes** to a Pushgateway path that includes the `run_id`, so Prometheus sees one time-series per (pipeline, stage) and the value updates on each run.
+
+### Wiring It Into Harness
+
+In your pipeline template (the composable architecture from [Harness: From Copy-Paste to Composable Pipeline Templates](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/)), add a single `post_pipeline` step:
+
+```yaml
+post_pipeline:
+  steps:
+    - step:
+        name: cost-export
+        type: shell
+        spec:
+          image: alpine:3.20
+          command:
+            - bash
+            - -c
+            - |
+              apk add --no-cache curl
+              curl -sfL https://your-internal-registry/harness-cost-exporter.sh | bash
+          env:
+            PUSHGATEWAY_URL: "{{ secrets.PUSHGATEWAY_URL }}"
+```
+
+Because this lives in the *template*, every pipeline that inherits it gets cost export for free. No per-service configuration. No copy-paste. This is the same composable pattern we used for policy gates and observability hooks, and it means you never have to remember to add it to a new service. You just don't.
+
+### Plugging Into Your Existing Monitoring Stack
+
+Once the metrics are in Prometheus (or pushed to Datadog via the Datadog Agent's Prometheus integration, or streamed to Grafana Cloud), the rest is standard:
+
+- **Grafana dashboard:** a row of panels per pipeline — wall time, CPU-seconds, peak RSS, cost — with a 30-day trend and a budget line overlaid. You'll immediately see the one stage that's eating everything.
+- **Alert rule (Prometheus):**
+
+```yaml
+- alert: PipelineStageCostSpike
+  expr: |
+    harness_stage_cost_usd
+    > 3 * avg_over_time(harness_stage_cost_usd[7d])
+  for: 5m
+  labels:
+    severity: warning
+  annotations:
+    summary: "Stage {{ $labels.stage }} cost is 3× its 7-day average"
+```
+
+- **Slack / PagerDuty:** route on the `severity` label as you would for any SRE alert. No new tooling, no new on-call rotation.
+
+If you're already emitting structured telemetry from your pipelines (the 20-line shell function from the [observability post](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/)), the cost metrics slot into the same JSON envelope. You get a single `POST` to your telemetry endpoint that carries both operational metrics (duration, exit code, artifact size) and financial metrics (CPU-seconds, peak RSS, estimated cost). One ingestion path, one query layer. Much easier to reason about than two.
+
+---
+
+## Common Mistakes When Instrumenting Pipeline Cost
+
+Having rolled this out across ~40 pipelines, the failure modes are consistent. You'll hit most of these if you're not careful:
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Measuring wall-clock instead of CPU-seconds | A stage with a 10-minute `docker pull` looks expensive even though it's 99 % I/O wait | Report both; budget on CPU-seconds, alert on wall-clock |
+| Using the runner's *peak* memory for billing when the provider bills on *average* | Cost overestimated by 2–5×, budgets too tight, false alerts | Check your provider's billing docs; use the right metric |
+| Not tagging self-hosted runners | Cloud cost and self-hosted cost land in different ledgers; total is invisible | Add `runner_type` to every record; join with cloud cost export monthly |
+| Budget set once and never revisited | A stage that took 2 min in 2024 now takes 7 min; the budget is 5× too low | Auto-adjust budget to P95 of last 30 runs, with a human-approval gate |
+| Exporter runs *before* the final stage completes | Last stage's cost is missing from the ledger | Use `post_pipeline` (runs after all stages), not a per-stage hook |
+| No `run_id` in the metric labels | Prometheus overwrites the previous run's values; you lose history | Always include `run_id` as a label or in the Pushgateway path |
+
+The last one is the most common and, frankly, the most expensive. Without a `run_id` label, your cost time-series is a single point that jumps up and down with every pipeline run. You can't trend it, can't compute a z-score, can't answer the question "was last week more expensive than this week?" Make the `run_id` mandatory in your schema. Bake it into the template so nobody can accidentally omit it.
+
+---
+
+## Tying It Back to the Full Harness
+
+Cost engineering doesn't exist in isolation. It interacts with every other layer of the autonomous agent harness we're building across this series:
+
+- **Templates** ([composable pipeline templates](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/)): budgets live in the template, not in each pipeline. A new service inherits the cost guardrails the moment it inherits the template. No follow-up ticket, no "oh, we need to configure cost tracking for the new microservice."
+- **Policy gates** ([policy-as-code guardrails](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/)): the "over budget → abort" rule is a Rego policy, unit-tested alongside your other gate policies. It's not a special case; it's `allow := input.stage_cost <= input.budget`.
+- **Zero-downtime pipelines** ([crafting zero-downtime pipelines](/posts/2026-11-20-harness-crafting-zero-downtime-pipelines-from-first-commit/)): canary and rollback stages add runner time. The cost ledger makes that overhead visible so you can decide whether a 5-minute canary window is worth the 0.03 USD it costs. (It is. But now you *know* it is, rather than assuming.)
+- **Self-service platform** ([building a self-service deploy platform](/posts/2026-11-20-harness-building-a-self-service-deploy-platform/)): when 200+ teams share a runner pool, per-team cost attribution from the ledger is what makes chargeback and showback possible.
+
+The cost ledger is the financial spine that connects all of these. Without it, the policy gates enforce *what* runs but not *how much it costs*. The templates standardise *structure* but not *spend*. The self-service platform scales *access* but not *accountability*. You end up with all the machinery and no one looking at the odometer.
+
+---
+
+## Summary
+
+| Component | What it does | Where it lives |
+|---|---|---|
+| `cost-collect.sh` (per-stage hook) | Captures wall-seconds, CPU-seconds, peak RSS | `on_success` hook in every stage |
+| Cost ledger table | Queryable, append-only record of every stage run | ClickHouse / Postgres / BigQuery |
+| Budget config | Per-stage and per-pipeline USD caps | Pipeline template variables |
+| Anomaly queries | Z-score spike, 7-day drift, right-sizing check | SQL view or Grafana data source |
+| `harness-cost-exporter.sh` (25 lines) | Pushes metrics to Prometheus / Pushgateway | `post_pipeline` step in the template |
+| Alert rules | PagerDuty / Slack on budget breach or spike | Prometheus Alertmanager / Datadog |
+
+The through-line is the same as the rest of this series: **make the harness visible, measurable, and enforceable**. Cost is no different from latency or error rate. Give it a metric, give it a budget, give it an alert, give it a gate. Then stop treating "CI/CD compute" as a black-box line item and start treating every runner-second as a budgeted, accountable, optimisable unit of work.
+
+The 25-line exporter is the smallest possible entry point. Drop it into one pipeline this week, watch the Grafana panel for a few days, and you'll see the stages you didn't know were expensive. That's the whole point. You don't need a six-month initiative. You need one `post_pipeline` step and a willingness to look at the numbers.

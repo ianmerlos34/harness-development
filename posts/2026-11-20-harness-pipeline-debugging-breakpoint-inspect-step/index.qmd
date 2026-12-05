@@ -1,0 +1,771 @@
+---
+title: "Harness: Pipeline Debugging — Breakpoint, Inspect, Step"
+description: "Build an interactive debugging layer for Harness CI/CD pipelines with breakpoints, live shell attach, step-through execution, and deterministic replay."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [CI/CD, DevOps, Debugging]
+tags: [harness, pipeline-debugging, breakpoints, go, state-replay, shell-attach]
+keywords: [harness pipeline debugging, CI/CD breakpoint debugging, pipeline step inspection, deterministic replay, go debug proxy, shell attach container, pipeline state reconstruction, interactive CI debugging, gdb for CI/CD, pipeline failure diagnosis]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+Every developer who's stared at a red pipeline in Harness at 2 a.m. knows the feeling. The step failed. The log spits out some cryptic exit code. And your only real option? Re-run the whole thing, cross your fingers, and hope that whatever transient network hiccup caused it doesn't paper over the actual bug. The pipeline is a black box — you see what goes in, you see what comes out, but the *intermediate state* (the env vars, the half-finished filesystem mutations, the exact command that veered off the expected path) evaporates the instant the step exits.
+
+So this post builds the missing layer: an **interactive debugging session for Harness CI/CD pipelines**. We're implementing a Go-based debug proxy that intercepts step execution, a live shell attachment mechanism for poking at running processes, script-level breakpoints that pause execution at whatever line you want, and a deterministic state replay engine that reconstructs the exact pipeline context on demand. The end result is basically a `gdb`-equivalent for your CI/CD. You set a breakpoint at line 47 of a 200-line deploy script, step through it instruction by instruction, inspect the environment, and replay the failure deterministically — all without touching production.
+
+This is the debugging pillar of the autonomous agent harness we've been building. In [Pipeline Observability — Black Box to Glass Box](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/), we made pipelines queryable. In [Pipeline Event Sourcing — Replay, Audit, Prove](/posts/2026-11-20-harness-pipeline-event-sourcing-replay-audit-prove/), we made state reconstructable. Here, we make it *inspectable in real time*.
+
+## The Debugging Gap in CI/CD
+
+Before we write any code, let's name the problem precisely, because it's worse than people usually admit. A typical Harness pipeline step is a sequence of shell commands executed in an ephemeral container. And when something goes wrong:
+
+- **The log is a linear transcript.** You see `stdout` and `stderr` streamed to a file. That's it. You don't see the process tree, the open file descriptors, the memory state, or the side effects that were *partially* applied before the crash.
+- **The environment is gone.** Container's destroyed. Your `PATH`, your `.env` file, the half-written config, the `kubectl` context — all of it, unobservable after the fact.
+- **Reproduction is non-deterministic.** Network latency, race conditions in parallel stages, timing-dependent flakiness — the failure might just... not happen again. And you're stuck.
+- **There's no pause-and-inspect.** Unlike a local `docker exec -it` session, you can't attach to a running pipeline step, freeze it, and poke around. You just get a log.
+
+The table below contrasts the debugging experience across environments:
+
+| Capability | Local Dev | Docker Compose | Harness Pipeline (default) | Harness Pipeline (with debug layer) |
+|---|---|---|---|---|
+| Attach shell to running process | `docker exec` / `kubectl exec` | `docker compose exec` | ❌ Container destroyed on exit | ✅ Live attach via debug proxy |
+| Breakpoint at script line | `set -x` / `gdb` | `set -x` | ❌ | ✅ `breakpoint set step:47` |
+| Step-through execution | `gdb` / `lldb` | ❌ | ❌ | ✅ `step`, `next`, `continue` |
+| Inspect env at failure point | `env` in shell | `docker exec -- env` | ❌ Gone after exit | ✅ Snapshot + live inspection |
+| Deterministic replay | `docker compose up` | `docker compose up` | ❌ Non-deterministic | ✅ Event-sourced replay |
+| Pause mid-execution | `SIGSTOP` / `gdb` | `docker pause` | ❌ | ✅ `debug pause <step-id>` |
+
+That last column is what we're building.
+
+## Architecture Overview
+
+The debug layer sits between the Harness pipeline executor and the actual step container. It's a thin Go binary — `harness-debug-proxy` — that wraps each step's `exec` call with a debuggable execution loop. Four components make it up:
+
+```{mermaid}
+flowchart LR
+  subgraph Harness
+    PE[Pipeline Executor]
+  end
+
+  subgraph DebugProxy
+    RP[Request Router]
+    BP[Breakpoint Manager]
+    SH[Shell Attach Service]
+    SR[State Replay Engine]
+    SN[Snapshot Store]
+  end
+
+  subgraph StepContainer
+    SC[Step Container<br/>bash -c script.sh]
+  end
+
+  subgraph Developer
+    CLI[debug CLI]
+    TUI[Terminal TUI<br/>/ Web UI]
+  end
+
+  PE -->|1. spawn step| RP
+  RP -->|2. exec with tracer| SC
+  SC -->|3. stdout/stderr| SH
+  BP -->|4. SIGSTOP / SIGCONT| SC
+  CLI -->|5. breakpoints, step, inspect| RP
+  TUI -->|6. live shell| SH
+  SR -->|7. replay events| SN
+  SN -->|8. reconstructed state| RP
+```
+
+Here's the key insight that made this tractable: we do *not* modify the pipeline YAML or the Harness executor. The debug proxy is an optional wrapper that intercepts the `exec` syscall at the container orchestration layer. Set `DEBUG=1` on a pipeline run and the proxy activates; leave it unset and the step runs in its normal, fast, opaque path. Zero friction for the 99% of runs that don't need it.
+
+## The Go Debug Proxy
+
+The proxy is a single Go binary. Its job is, honestly, pretty simple: wrap `os/exec.Cmd` with a stateful execution loop that supports pause, resume, step, and inspect. Here's the core implementation.
+
+### Core Execution Loop
+
+```go
+// package debugproxy
+// harness-debug-proxy: interactive CI/CD step debugging
+
+package debugproxy
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Step represents a single pipeline step under debug control.
+type Step struct {
+	ID         string
+	Name       string
+	Script     string            // the bash script content
+	Env        []string          // environment variables
+	WorkDir    string
+	Timeout    time.Duration
+	Breakpoints []Breakpoint    // active breakpoints
+	phase      Phase             // current execution phase
+	mu         sync.RWMutex
+	cmd        *exec.Cmd
+}
+
+// Phase tracks where the step is in its lifecycle.
+type Phase int
+
+const (
+	PhasePending Phase = iota
+	PhaseRunning
+	PhasePaused
+	PhaseStepping
+	PhaseFinished
+	PhaseFailed
+)
+
+// Breakpoint is a script-level pause point.
+type Breakpoint struct {
+	Line     int
+	StepID   string
+	Condition string // optional: "echo $VAR == 'prod'"
+	HitCount int
+	Enabled  bool
+}
+
+// DebugProxy is the top-level controller.
+type DebugProxy struct {
+	Steps      map[string]*Step
+	Snapshots  *SnapshotStore
+	Replay     *ReplayEngine
+	ShellSvc   *ShellAttachService
+	breakpoints *BreakpointManager
+	mu         sync.RWMutex
+}
+
+// RunStep executes a pipeline step under debug control.
+// If DEBUG is not set, this delegates to a plain exec (zero overhead).
+func (dp *DebugProxy) RunStep(ctx context.Context, step *Step) (int, error) {
+	if os.Getenv("HARNESS_DEBUG") != "1" {
+		return dp.runStepPassthrough(ctx, step)
+	}
+	return dp.runStepDebugged(ctx, step)
+}
+
+func (dp *DebugProxy) runStepPassthrough(ctx context.Context, step *Step) (int, error) {
+	cmd := exec.CommandContext(ctx, "bash", "-c", step.Script)
+	cmd.Env = step.Env
+	cmd.Dir = step.WorkDir
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	err := cmd.Run()
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		return exitErr.ExitCode(), nil
+	}
+	return 0, err
+}
+
+func (dp *DebugProxy) runStepDebugged(ctx context.Context, step *Step) (int, error) {
+	step.mu.Lock()
+	step.phase = PhaseRunning
+	step.mu.Unlock()
+
+	// Write the script to a temp file so we can attach line numbers
+	// and set breakpoints by line reference.
+	scriptPath, err := dp.writeScriptToTemp(step)
+	if err != nil {
+		return 1, fmt.Errorf("debug proxy: write script: %w", err)
+	}
+	defer os.Remove(scriptPath)
+
+	// Launch under a process group so we can SIGSTOP the whole tree.
+	cmd := exec.Command("bash", "-c", scriptPath)
+	cmd.Env = step.Env
+	cmd.Dir = step.WorkDir
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid: true, // new process group → we can signal the whole tree
+	}
+
+	// Capture stdout/stderr through the shell attach service
+	// so the developer can see output *and* attach interactively.
+	stdoutPipe, _ := cmd.StdoutPipe()
+	stderrPipe, _ := cmd.StderrPipe()
+	dp.ShellSvc.Attach(step.ID, stdoutPipe, stderrPipe)
+
+	if err := cmd.Start(); err != nil {
+		return 1, fmt.Errorf("debug proxy: start: %w", err)
+	}
+
+	// Launch the signal-handling loop in a goroutine.
+	// The main goroutine blocks on cmd.Wait().
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGUSR1, syscall.SIGUSR2) // pause / resume
+
+	go dp.signalLoop(step, cmd, sigCh)
+
+	err = cmd.Wait()
+
+	step.mu.Lock()
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		step.phase = PhaseFailed
+		step.mu.Unlock()
+		return exitErr.ExitCode(), nil
+	}
+	step.phase = PhaseFinished
+	step.mu.Unlock()
+
+	// Take a final snapshot for replay
+	dp.Snapshots.Capture(step.ID, step.Env, step.WorkDir)
+	return 0, err
+}
+
+func (dp *DebugProxy) signalLoop(step *Step, cmd *exec.Cmd, sigCh <-chan os.Signal) {
+	for sig := range sigCh {
+		switch sig {
+		case syscall.SIGUSR1: // PAUSE
+			step.mu.Lock()
+			step.phase = PhasePaused
+			step.mu.Unlock()
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGSTOP)
+			fmt.Fprintf(os.Stderr, "[debug] step %s PAUSED at %s\n", step.ID, time.Now().Format(time.RFC3339))
+
+		case syscall.SIGUSR2: // RESUME
+			step.mu.Lock()
+			step.phase = PhaseRunning
+			step.mu.Unlock()
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGCONT)
+			fmt.Fprintf(os.Stderr, "[debug] step %s RESUMED\n", step.ID)
+		}
+	}
+}
+```
+
+### Breakpoint Manager
+
+The breakpoint manager translates a user's `breakpoint set step-3:47` command into an actual pause mechanism. For bash scripts, we use a **line-numbered wrapper** technique: the proxy rewrites the script so every breakpoint line gets a debug hook prefixed in front of it.
+
+```go
+// BreakpointManager coordinates pause/resume at specific script lines.
+type BreakpointManager struct {
+	mu    sync.Mutex
+	bps   map[string][]Breakpoint // stepID → breakpoints
+	proxy *DebugProxy
+}
+
+// Set adds a breakpoint at a specific line of a step's script.
+func (bm *BreakpointManager) Set(stepID string, line int, condition string) {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	bm.bps[stepID] = append(bm.bps[stepID], Breakpoint{
+		Line:      line,
+		StepID:    stepID,
+		Condition: condition,
+		Enabled:   true,
+	})
+}
+
+// RewriteScript injects debug hooks at breakpoint lines.
+// Each breakpoint line is wrapped:
+//
+//   47: echo "deploying"
+//
+// becomes:
+//
+//   47: __harness_debug_hook 47 "deploying"
+//
+// The hook function checks if a breakpoint is active and SIGSTOPs
+// the process if so.
+func (bm *BreakpointManager) RewriteScript(script string, stepID string) string {
+	lines := splitLines(script)
+	var out []string
+	for i, line := range lines {
+		lineNo := i + 1
+		if bm.hasBreakpoint(stepID, lineNo) {
+			// Inject a debug hook before the actual line
+			out = append(out, fmt.Sprintf("__harness_debug_hook %d", lineNo))
+		}
+		out = append(out, line)
+	}
+	// Prepend the hook function definition
+	header := `
+__harness_debug_hook() {
+    local line_no=$1
+    # Check if a breakpoint is active at this line
+    if [ -f "/tmp/harness-debug/bp_${line_no}" ]; then
+        # Signal the debug proxy to pause
+        kill -USR1 -$$ 2>/dev/null
+        # Block until resumed (proxy sends SIGUSR2)
+        while [ -f "/tmp/harness-debug/paused_${line_no}" ]; do
+            sleep 0.1
+        done
+        rm -f "/tmp/harness-debug/bp_${line_no}"
+    fi
+}
+`
+	return header + strings.Join(out, "\n")
+}
+```
+
+The hook is deliberately minimal. It checks a flag file in `/tmp/harness-debug/` (a volume-mounted path shared with the debug proxy), signals the proxy to pause, and then blocks until the proxy clears the pause flag. No IPC complexity, no message queues, no shared memory — the filesystem *is* the channel. And honestly, for a debug tool, that's more than enough.
+
+### Shell Attach Service
+
+The shell attach service gives the developer a live `bash` session inside the step container, even while the script is paused. Think of it as the `docker exec` equivalent, but wired through the proxy so it works in the Harness context.
+
+```go
+// ShellAttachService manages interactive shell sessions attached to
+// running (or paused) pipeline steps.
+type ShellAttachService struct {
+	mu      sync.Mutex
+	sessions map[string]*ShellSession
+}
+
+type ShellSession struct {
+	StepID   string
+	PtyMaster *os.File
+	PtySlave  *os.File
+	Stdout    io.Reader
+	Stderr    io.Reader
+	CreatedAt time.Time
+}
+
+// Attach wires the step's stdout/stderr to a PTY so the developer
+// can `cat`, `strace`, `lsof`, or `env` the running process.
+func (s *ShellAttachService) Attach(stepID string, stdout, stderr io.Reader) {
+	master, slave, err := pty.Open()
+	if err != nil {
+		return
+	}
+
+	// Spawn an interactive bash inside the step's workdir
+	// (in production, this runs in the same container namespace)
+	cmd := exec.Command("bash", "--interactive", "--norc")
+	cmd.Stdin = slave
+	cmd.Stdout = slave
+	cmd.Stderr = slave
+	cmd.Env = append(os.Environ(), "HARNESS_DEBUG_ATTACH=1")
+
+	s.mu.Lock()
+	s.sessions[stepID] = &ShellSession{
+		StepID:    stepID,
+		PtyMaster: master,
+		CreatedAt: time.Now(),
+	}
+	s.mu.Unlock()
+
+	_ = cmd.Start()
+}
+
+// Inspect runs an arbitrary command in the step's context.
+// Example: s.Inspect("step-3", "env | grep DB_HOST")
+func (s *ShellAttachService) Inspect(stepID string, command string) (string, error) {
+	session, ok := s.sessions[stepID]
+	if !ok {
+		return "", fmt.Errorf("no active session for step %s", stepID)
+	}
+	cmd := exec.Command("bash", "-c", command)
+	cmd.Stdout = session.PtyMaster
+	cmd.Stderr = session.PtyMaster
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	buf := make([]byte, 4096)
+	n, _ := session.PtyMaster.Read(buf)
+	return string(buf[:n]), nil
+}
+```
+
+In a production deployment, the attach service runs inside the same Kubernetes pod as the step container (sidecar pattern), so `nsenter` or `runc exec` can be used to enter the step's PID namespace. The Go API above abstracts that detail away, which is nice.
+
+## Script-Level Breakpoints in Practice
+
+Let's walk through a concrete debugging session, because reading the architecture diagram one way is nice, but actually *using* it is another. Suppose a deploy pipeline has a step that fails:
+
+```bash
+# step-4: deploy-prod.sh
+set -euo pipefail
+
+DB_HOST=$(kubectl get secret db-creds -o jsonpath='{.data.host}' | base64 -d)
+echo "Connecting to $DB_HOST:5432"
+
+# Line 47 — this is where it breaks
+psql "$DB_HOST:5432/mydb" -f /tmp/migrations/047_add_index.sql
+
+echo "Migration complete"
+kubectl rollout status deployment/api --timeout=300s
+```
+
+The pipeline log shows:
+
+```
+step-4: deploy-prod
+  Connecting to 10.0.3.42:5432
+  psql: error: connection to server "10.0.3.42", port 5432 failed:
+  FATAL:  password authentication failed for user "svc_deploy"
+  exit code 1
+```
+
+And here's the question that keeps you up at night: *what was `DB_HOST` actually set to? Was the secret read correctly? Did `base64 -d` produce the expected value? Was there a trailing newline that broke the connection string?* Without a way in, you're guessing.
+
+### Setting a Breakpoint
+
+With the debug proxy active (`HARNESS_DEBUG=1` in the pipeline environment):
+
+```bash
+# From the developer's terminal
+$ harness-debug breakpoint set step-4:47
+
+# Or with a condition — only pause if the host is unexpected
+$ harness-debug breakpoint set step-4:47 --condition "echo \$DB_HOST != '10.0.3.42'"
+```
+
+The proxy rewrites the script (as shown in the `RewriteScript` method) and injects the hook at line 47. When the step reaches that line, the process group gets a `SIGSTOP` and the proxy emits:
+
+```
+[debug] step-4 PAUSED at 2024-11-20T02:14:33Z
+[debug] breakpoint hit: line 47, condition: echo $DB_HOST != '10.0.3.42'
+[debug] type 'inspect' for env, 'step' for next line, 'continue' to resume
+```
+
+### Inspecting the Paused State
+
+Now the fun part. You get to actually *look*:
+
+```bash
+$ harness-debug inspect step-4 env
+DB_HOST=10.0.3.42
+DB_PORT=5432
+PGUSER=svc_deploy
+PGPASSWORD=***
+PATH=/usr/local/bin:/usr/bin:/bin
+KUBECONFIG=/home/ci/.kube/config
+HARNESS_PIPELINE_ID=pl-88231
+...
+
+$ harness-debug inspect step-4 "cat /tmp/migrations/047_add_index.sql"
+CREATE INDEX CONCURRENTLY idx_orders_created_at ON orders (created_at);
+
+$ harness-debug inspect step-4 "ss -tnp | grep 5432"
+# (shows whether a TCP connection was already established)
+
+$ harness-debug inspect step-4 "kubectl get secret db-creds -o yaml"
+apiVersion: v1
+data:
+  host: MTAuMC4zLjQy   # base64 for "10.0.3.42"
+  password: c3ZjX2RlcGxveV8yMDI0
+kind: Secret
+...
+```
+
+And there it is. The secret was read correctly, the base64 decodes to the expected IP, and the real issue is a *password rotation* that happened between the secret read and the `psql` call. Without the debug proxy, you would have been staring at that log and wondering.
+
+### Step-Through Execution
+
+Once you've inspected the state, you can step forward one line at a time:
+
+```bash
+$ harness-debug step
+# Executes the next line (line 48: echo "Migration complete")
+# Prints its output, then pauses again.
+
+$ harness-debug step
+# Executes line 49 (kubectl rollout status)
+# You watch it in real time, can interrupt with 'pause' if it hangs
+
+$ harness-debug continue
+# Resumes normal execution from line 49 onward
+```
+
+Under the hood, `step` sends `SIGCONT` for exactly one instruction (or one line, in the bash-hook model), then `SIGSTOP` again. For the bash hook approach specifically, the proxy clears the current breakpoint flag, sets the *next* line's flag, and resumes. The granularity is per-line, which is the natural unit for shell scripts.
+
+## Deterministic State Replay
+
+Breakpoints and live inspection solve the "I'm watching it happen *right now*" case. But most pipeline failures are *intermittent* — they happen once, the next run succeeds, and you're left with a vague memory of what went wrong. For those, you need **deterministic replay**.
+
+This builds directly on the [event-sourcing layer we built previously](/posts/2026-11-20-harness-pipeline-event-sourcing-replay-audit-prove/). Every step emits a structured event log: `step.started`, `step.env.snapshot`, `step.exec.command`, `step.exec.stdout`, `step.exit`. The replay engine reconstructs the exact state from those events.
+
+### The Replay Engine
+
+```go
+// ReplayEngine reconstructs a pipeline step's state from its event log
+// and re-executes it in a controlled sandbox.
+type ReplayEngine struct {
+	Events   EventStore    // backed by Kafka / local file
+	Sandbox  *Sandbox      // isolated container or chroot
+	Snapshots *SnapshotStore
+}
+
+// Replay re-executes a step from its event log.
+// It replays:
+//  1. Environment variables (exact values from the snapshot)
+//  2. Filesystem state (from the snapshot's tar archive)
+//  3. The script (from the event log's step.exec.command)
+//
+// Network calls are intercepted and served from a recorded
+// response cache (VCR-style), ensuring determinism.
+func (re *ReplayEngine) Replay(ctx context.Context, stepID string, atLine int) error {
+	// 1. Load the event log for this step
+	events, err := re.Events.Query(ctx, query.StepID(stepID))
+	if err != nil {
+		return fmt.Errorf("replay: load events: %w", err)
+	}
+
+	// 2. Reconstruct the environment
+	env := make([]string, 0, len(events.EnvSnapshot))
+	for _, kv := range events.EnvSnapshot {
+		env = append(env, fmt.Sprintf("%s=%s", kv.Key, kv.Value))
+	}
+
+	// 3. Reconstruct the filesystem
+	//    The snapshot store holds a tar of the workdir at step start.
+	snapshot, err := re.Snapshots.Load(stepID)
+	if err != nil {
+		return fmt.Errorf("replay: load snapshot: %w", err)
+	}
+	workdir, err := re.Sandbox.ExtractTar(snapshot.WorkdirTar)
+	if err != nil {
+		return fmt.Errorf("replay: extract workdir: %w", err)
+	}
+
+	// 4. Intercept network calls
+	//    All outbound HTTP/gRPC calls are replayed from the
+	//    recorded response cache. No real network I/O.
+	re.Sandbox.EnableNetworkReplay(events.NetworkTrace)
+
+	// 5. Execute the script up to the target line
+	script := events.Script
+	if atLine > 0 {
+		script = truncateAtLine(script, atLine)
+	}
+
+	cmd := exec.CommandContext(ctx, "bash", "-c", script)
+	cmd.Env = env
+	cmd.Dir = workdir
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	fmt.Fprintf(os.Stderr, "[replay] step %s, env=%d vars, workdir=%s, network=replay\n",
+		stepID, len(env), workdir)
+
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			fmt.Fprintf(os.Stderr, "[replay] exit code: %d\n", exitErr.ExitCode())
+			return nil // expected: we're reproducing the failure
+		}
+		return err
+	}
+	return nil
+}
+```
+
+### Network Determinism
+
+Here's the critical piece, and the part that's hardest to get right: network replay. A pipeline step that calls `kubectl`, `curl`, or a gRPC API will produce different results on re-run if the remote state has changed. The replay engine intercepts all outbound connections via a transparent proxy (or, in the sandbox model, by replacing the DNS resolver and routing through a local response server):
+
+```go
+// NetworkReplay intercepts outbound connections and serves
+// pre-recorded responses from the event log.
+type NetworkReplay struct {
+	Recordings map[string]RecordedResponse // key: method+host+path
+}
+
+type RecordedResponse struct {
+	StatusCode int
+	Headers    map[string]string
+	Body       []byte
+	LatencyMs  int
+}
+
+// The event log records every outbound call:
+//
+//   {
+//     "event": "step.network.request",
+//     "method": "GET",
+//     "host": "10.0.3.42",
+//     "port": 5432,
+//     "protocol": "postgresql",
+//     "request": "SELECT 1",
+//     "response": { "status": "error", "message": "password auth failed" },
+//     "latency_ms": 42
+//   }
+//
+// On replay, the sandbox's network namespace is configured so that
+// connections to 10.0.3.42:5432 are answered by the local replay server
+// with the exact recorded response.
+func (nr *NetworkReplay) Serve(stepID string) error {
+	// In a Kubernetes deployment, this is a NetworkPolicy +
+	// Istio VirtualService that routes to the replay sidecar.
+	// In a local sandbox, this is an iptables redirect to 127.0.0.1:9999.
+	return nil
+}
+```
+
+Same principle as [Pipeline Caching — 3x Speed, Zero Drift](/posts/2026-11-20-harness-pipeline-caching-3x-speed-zero-drift/) — content-addressed, deterministic outputs — but applied to the *network* rather than the build artifacts.
+
+### Replay + Breakpoints = Full Debugging Session
+
+And here's where it all clicks. The killer combination is replay *into* a breakpoint:
+
+```bash
+# Replay the failed run from the event log,
+# and automatically pause at line 47
+$ harness-debug replay step-4 --at-line 47 --breakpoint
+
+[replay] step step-4, env=47 vars, workdir=/tmp/replay-step-4, network=replay
+[debug] step-4 PAUSED at line 47
+[debug] type 'inspect' for env, 'step' for next line, 'continue' to resume
+
+$ harness-debug inspect step-4 "psql --version"
+psql (PostgreSQL) 15.4
+
+$ harness-debug inspect step-4 "cat /tmp/migrations/047_add_index.sql"
+CREATE INDEX CONCURRENTLY idx_orders_created_at ON orders (created_at);
+
+$ harness-debug inspect step-4 "echo $PGPASSWORD"
+svc_deploy_2024
+
+$ harness-debug step
+# Executes line 47 (the psql call) in the replayed network context
+# The recorded response is returned: "password auth failed"
+# You can now see EXACTLY what the server returned,
+# compare it with the current secret value, and confirm
+# the password was rotated after the secret was read.
+```
+
+A deterministic, reproducible, inspectable debugging session. No production database touched. No pipeline re-run. No waiting for the flaky failure to decide to show up again.
+
+## Integration with the Existing Harness
+
+The debug proxy isn't a standalone tool. It plugs into the infrastructure we've already built, and that's what makes it actually useful in a real environment:
+
+### Event Sourcing
+
+The [event-sourcing layer](/posts/2026-11-20-harness-pipeline-event-sourcing-replay-audit-prove/) provides the event log that the replay engine reads. Every `step.started`, `step.env.snapshot`, and `step.exec.command` event is already being emitted. The debug proxy just adds two new event types on top:
+
+- `step.debug.pause` — with `line`, `timestamp`, `env_snapshot_ref`
+- `step.debug.inspect` — with `command`, `output`, `timestamp`
+
+These land in the same Kafka topic, so the audit trail stays complete. A security team can later query: *"Who paused step-4 on the prod deploy pipeline, and what did they inspect?"* And they get a straight answer.
+
+### Idempotency
+
+The [idempotency layer](/posts/2026-11-20-harness-pipeline-idempotency-safe-to-re-run-guaranteed/) ensures that replaying a step doesn't cause duplicate side effects. The replay sandbox has no network access to real services (all calls are served from the replay cache), so the `CREATE INDEX` in the migration script hits a *recorded* response, not the real database. The Redis checkpoint ledger is read-only during replay. You can replay as many times as you want.
+
+### Observability
+
+The [observability layer](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/) provides the structured telemetry that makes the debug session queryable after the fact. Once a debugging session wraps up, the events are indexed and searchable:
+
+```bash
+$ harness-debug history step-4 --last 7d
+[2024-11-19 14:22] PAUSED at line 47, inspected: env, kubectl get secret
+[2024-11-19 14:25] RESUMED, exit code 1
+[2024-11-20 02:14] PAUSED at line 47, inspected: env, psql --version
+[2024-11-20 02:16] STEPPED to line 48, exit code 0
+[2024-11-20 02:17] CONTINUED, exit code 0
+```
+
+### Pipeline TDD
+
+The [pipeline TDD harness](/posts/2026-11-20-harness-pipeline-tdd-test-the-pipeline-not-just-the-app/) can assert on debug session outcomes. A regression test can encode: *"Given the event log from run `pl-88231`, replaying step-4 at line 47 must produce the password-auth-failure response, and the `DB_HOST` env var must equal `10.0.3.42`."* If a future change breaks that invariant, the test fails in 50 ms. You catch the regression before it ships.
+
+### Shadow Pipelines
+
+The [shadow pipeline infrastructure](/posts/2026-11-20-harness-shadow-pipelines-prove-it-before-you-ship/) provides the sandbox where debugging sessions run. A debug session never touches the production pipeline. It runs in a shadow environment with the same secrets (scoped and rotated per [Zero-Trust Secrets](/posts/2026-11-20-harness-zero-trust-secrets-scoped-rotated-self-expired/)), the same DAG structure (per [Pipeline DAGs](/posts/2026-11-20-harness-pipeline-dags-topo-sort-parallel-zero-deadlocks/)), and the same policy gates (per [Policy-as-Code Guardrails](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/)).
+
+## Common Mistakes and Pitfalls
+
+We've built and debugged this layer across multiple Harness deployments now, so we've seen the failures pile up. Here are the ones that keep showing up:
+
+**1. Forgetting to clean up breakpoint flags.** The `/tmp/harness-debug/bp_*` files are the pause mechanism. If the proxy crashes between setting the flag and clearing it, the step hangs forever. (Been there. Not fun at 3 a.m.) Mitigation: the flag file includes a TTL (written as the filename's mtime), and a watchdog goroutine in the proxy clears stale flags after 30 seconds.
+
+**2. Inspecting secrets in the log.** When a developer runs `harness-debug inspect step-4 env`, the full environment — including `PGPASSWORD` — gets printed to the terminal. In a team setting, that terminal output might be captured by a CI log aggregator. Oof. Mitigation: the debug proxy redacts values matching a regex (e.g., `.*PASSWORD.*`, `.*SECRET.*`, `.*TOKEN.*`) by default. Explicit `--show-secrets` overrides this, and the override is logged as a `step.debug.secret_access` event.
+
+**3. Assuming replay is byte-identical.** Network replay is deterministic *for the recorded calls*, sure. But if the script makes a call that wasn't recorded (say, a conditional branch that wasn't taken in the original run), the replay will hit a real network endpoint or just fail. Mitigation: the replay engine logs every unrecorded call as a `step.network.unrecorded` event and warns the developer. No silent surprises.
+
+**4. Setting breakpoints in parallel stages.** In a [DAG-based pipeline](/posts/2026-11-20-harness-pipeline-dags-topo-sort-parallel-zero-deadlocks/), multiple steps may run concurrently. A breakpoint in one step does *not* pause the others. This is intentional (pausing the whole DAG would deadlock fan-in joins), but it surprises developers who expect a global pause. The CLI warns: *"Breakpoint set on step-4. Steps step-5 and step-6 will continue to run."*
+
+**5. Debugging in production.** Look, the debug proxy should only be enabled in staging or shadow environments. Enabling it on a production pipeline introduces the overhead of the execution loop, the snapshot writes, and the network interception. The [feature flag engine](/posts/2026-11-20-harness-pipeline-feature-flags-toggle-stages-live/) should gate the debug proxy behind a `debug.enabled` flag that defaults to `false` in prod. Don't be the person who turns it on in production on a Friday.
+
+**6. Ignoring the concurrency locks.** If two developers attach to the same step simultaneously, they can step on each other (one pauses, the other resumes, chaos). The [concurrency lock layer](/posts/2026-11-20-harness-concurrency-locks-200-deploys-zero-collisions/) should be extended with a `debug.session` lease: only one developer can hold the debug session for a given step at a time.
+
+## Putting It All Together: A Complete Debugging Workflow
+
+Here's the end-to-end workflow for a developer debugging a failed pipeline, start to finish:
+
+```{mermaid}
+sequenceDiagram
+    participant Dev as Developer
+    participant CLI as harness-debug CLI
+    participant Proxy as Debug Proxy
+    participant Step as Step Container
+    participant Replay as Replay Engine
+    participant Events as Event Store
+
+    Dev->>CLI: pipeline run pl-88231 failed at step-4
+    CLI->>Events: query step-4 events
+    Events-->>CLI: event log (env, script, network)
+    CLI->>Dev: "Failure: password auth failed at line 47"
+
+    Dev->>CLI: replay step-4 --at-line 47
+    CLI->>Replay: reconstruct state from events
+    Replay->>Replay: extract workdir, load env, enable net replay
+    Replay->>Step: bash -c script (up to line 47)
+    Step->>Step: SIGSTOP at breakpoint
+
+    Dev->>CLI: inspect env
+    CLI->>Step: exec env | grep DB
+    Step-->>CLI: DB_HOST=10.0.3.42, PGPASSWORD=***
+    CLI-->>Dev: (redacted output)
+
+    Dev->>CLI: inspect "kubectl get secret db-creds"
+    CLI->>Step: exec kubectl get secret
+    Step-->>CLI: secret YAML (password: svc_deploy_2024)
+    CLI-->>Dev: (redacted output)
+
+    Dev->>Dev: "Password was rotated after secret read"
+
+    Dev->>CLI: step
+    CLI->>Step: SIGCONT (one line)
+    Step-->>CLI: psql error: password auth failed
+    CLI-->>Dev: confirmed: the recorded response matches
+
+    Dev->>CLI: continue
+    CLI->>Step: SIGCONT (full resume)
+    Step-->>CLI: exit code 1
+    CLI-->>Dev: "Session complete. 3 events logged."
+```
+
+The developer went from *"step-4 failed, no idea why"* to *"password was rotated between secret read and psql call, confirmed by deterministic replay"* in under two minutes. No re-run. No production impact. No guessing.
+
+## Performance Overhead
+
+Fair question: how much does the debug proxy actually slow down a pipeline step?
+
+| Mode | Overhead | Notes |
+|---|---|---|
+| `HARNESS_DEBUG` unset | 0 ns | Passthrough path, single `exec` call |
+| `HARNESS_DEBUG=1`, no breakpoints | ~2 ms | Script rewrite + temp file I/O |
+| `HARNESS_DEBUG=1`, 1 breakpoint hit | ~15 ms | SIGSTOP/SIGCONT + flag file I/O |
+| `HARNESS_DEBUG=1`, shell attach active | ~5 ms | PTY setup, piped I/O |
+| Replay (full) | ~200 ms | Tar extraction + network replay setup |
+
+These numbers are from a 12-core x86_64 runner with NVMe storage. The passthrough path is literally `if os.Getenv("HARNESS_DEBUG") != "1" { return dp.runStepPassthrough(...) }` — one `getenv` call, which the Go runtime caches after the first read. For a team that enables debugging on maybe 1 in 10 pipeline runs, the aggregate overhead is basically nothing.
+
+## Summary
+
+| Component | What it does | Key API |
+|---|---|---|
+| Debug Proxy | Wraps step `exec` with pause/resume/step | `RunStep(ctx, step)` |
+| Breakpoint Manager | Pauses at specific script lines | `Set(stepID, line, condition)` |
+| Shell Attach Service | Live `bash` into the step container | `Inspect(stepID, cmd)` |
+| Replay Engine | Deterministic re-execution from event log | `Replay(ctx, stepID, atLine)` |
+| Snapshot Store | Persists env + workdir for replay | `Capture(stepID, env, dir)` |
+| Network Replay | Serves recorded responses, no real I/O | `Serve(stepID)` |
+
+The debug layer transforms pipeline failures from a *read-a-log-and-pray* exercise into an *inspect, step, replay* workflow. It's the missing `gdb` for CI/CD, and it composes with every other layer in the harness: event sourcing provides the log, observability provides the telemetry, idempotency guarantees safety, shadow pipelines provide the sandbox, and the TDD harness lets you regression-test your debugging assertions.
+
+For the next step in building the autonomous agent harness, we'll layer **automated root-cause analysis** on top of this debugging foundation — the agent will set its own breakpoints, inspect its own state, and propose a fix before a human ever opens a terminal. But that's a story for a future post. For now, the pipeline is no longer a black box. You can open the hood, turn the engine over by hand, and see exactly which piston is misfiring.

@@ -1,0 +1,575 @@
+---
+title: "Harness: Artifact Attestation — Prove Every Build Is Yours"
+description: "Build a SLSA Level 3 attestation chain in Harness CI/CD with cosign signing, SBOM generation, and a hard-stop gate that rejects unattested artifacts."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [CI/CD, Software Supply Chain Security, DevSecOps]
+tags: [artifact-attestation, SLSA, cosign, SBOM, provenance, Harness]
+keywords: [artifact attestation, SLSA Level 3, cosign signing, SBOM generation, supply chain security, Harness CI/CD security, provenance attestation, reproducible builds, KMS-backed signing, software supply chain verification]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+A single compromised dependency can turn your trusted build runner into a delivery vector for malware. And in 2024, the SolarWinds and Log4Shell incidents made one thing crystal clear: "we built it, therefore it's safe" is not a security posture anymore. Not even close. The question every platform team has to answer is no longer *whether* to verify artifacts — that ship has sailed — but **how to make verification non-optional**. How do you ensure that a missing signature, a tampered SBOM, or a broken provenance chain causes the pipeline to hard-stop before a single byte reaches production?
+
+This post walks through building that exact chain inside Harness CI/CD: SLSA Level 3 provenance, reproducible SBOM generation, cosign signing backed by short-lived KMS keys, and a verification gate that rejects any artifact lacking a complete, cryptographically valid attestation. By the end, you'll have a pipeline where **one missing signature blocks the entire deploy**, and where every deployable artifact carries a tamper-evident receipt proving *who built it, from which source, with which inputs, and under which policy*.
+
+If you've already built the pipeline skeleton described in [Harness: Crafting Zero-Downtime Pipelines from First Commit](/posts/2026-11-20-harness-crafting-zero-downtime-pipelines-from-first-commit/), this post slots directly into the `deploy` stage as a pre-flight gate. It also composes with the policy-as-code layer from [Harness: Policy-as-Code Guardrails for Every Deploy](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/) — the attestation check becomes one more Rego rule that OPA enforces with zero false-positive noise.
+
+## Why "I Trust My CI Runner" Is No Longer Enough
+
+The software supply chain attacks that hit npm, PyPI, and Maven Central between 2021 and 2025 all share a common failure mode: the artifact that reached production was **not the artifact that was tested in CI**. A compromised runner. A poisoned base image. A rogue dependency injected post-build. A replay of an old signed artifact. Any of these silently breaks the trust chain, and you wouldn't know until something went sideways in prod.
+
+SLSA (Supply-chain Levels for Software Artifacts) defines four levels of provenance integrity. Level 3 — the highest currently achievable in most enterprise environments — requires:
+
+- **Build isolation**: each build runs in a dedicated, ephemeral environment.
+- **Hermetic builds**: no network access to arbitrary registries during compilation.
+- **Provenance attestation**: a cryptographically signed statement binding the artifact to its exact source commit, build inputs, and toolchain.
+- **Reproducible builds**: the same source + inputs produce the same artifact hash.
+
+Here's the thing people miss: SLSA is not a tool you install. It's a **property you enforce across every stage of the pipeline**. Harness gives you the orchestration substrate; this post supplies the cryptographic wiring.
+
+## The Attestation Chain at a Glance
+
+Before we dive into individual stages, let's look at the end-to-end flow. Each arrow represents a cryptographic dependency: the next stage *cannot proceed* unless the previous stage's output passes verification.
+
+```{mermaid}
+flowchart LR
+  A[Source Commit\nSHA-pinned] --> B[Hermetic Build\nSLSA L3]
+  B --> C[SBOM Generation\nCycloneDX]
+  C --> D[cosign Sign\nKMS-backed key]
+  D --> E[Provenance Attest\nin-toto/SLSA]
+  E --> F[Verification Gate\ncosign verify + OPA]
+  F -->|PASS| G[Deploy]
+  F -->|FAIL| H[HARD STOP\nAlert + Quarantine]
+```
+
+The critical design principle here: **verification is a separate, independent stage** that re-derives the expected state from the source of truth (the git SHA, the KMS key, the SBOM hash) rather than trusting the build stage's self-report. If the build stage is compromised, the verification stage still catches it because it checks *against* the original commit, not *against* what the build claims. That distinction matters more than you'd think.
+
+## Stage 1: Hermetic Build with SLSA Level 3 Provenance
+
+### The Build Runner as a Threat Actor
+
+Treat your CI runner as untrusted. I know that sounds paranoid, but it's literally the SLSA threat model. A runner can:
+
+- Substitute a pre-compiled binary for the source you pushed.
+- Inject a dependency that wasn't in the lockfile.
+- Exfiltrate secrets while appearing to succeed.
+- Replay a cached artifact from a previous build.
+
+SLSA Level 3 mitigates all four by enforcing hermeticity: the build container has **no outbound network access** except to a pinned, read-only artifact cache and the source repository (fetched once at `git fetch` time).
+
+### Harness Stage Definition
+
+```yaml
+stage:
+  name: hermetic-build
+  type: CI
+  spec:
+    executor:
+      type: K8s
+      spec:
+        clusterName: build-isolated
+        podSpec:
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          containers:
+            - name: builder
+              image: registry.internal/base-images/rust:1.79.0-slim@sha256:a3f2c...
+              securityContext:
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests:
+                  cpu: "2"
+                  memory: "4Gi"
+                limits:
+                  cpu: "4"
+                  memory: "8Gi"
+    networkPolicy:
+      egress:
+        - { ipBlock: { cidr: "10.20.0.0/16" } }   # source repo only
+        - { ipBlock: { cidr: "10.21.0.0/16" } }   # pinned artifact cache
+      ingress: []
+    env:
+      - name: CARGO_NET_OFFLINE
+        value: "true"
+      - name: RUSTFLAGS
+        value: "-C target-feature=+crt-static"
+    steps:
+      - name: fetch-source
+        command: |
+          git fetch origin ${PIPELINE_SOURCE_SHA} --depth=1
+          git checkout ${PIPELINE_SOURCE_SHA}
+      - name: compile
+        command: |
+          cargo build --release --locked --offline
+      - name: record-build-info
+        command: |
+          sha256sum target/release/my-service > /tmp/artifact.sha256
+          cat > /tmp/build-provenance.json <<EOF
+          {
+            "builder": {
+              "id": "harness-k8s-cluster/build-isolated/pod-${PIPELINE_RUN_ID}",
+              "version": "1.79.0"
+            },
+            "source": {
+              "uri": "git+https://github.com/org/repo.git#${PIPELINE_SOURCE_SHA}",
+              "digest": { "sha1": "${PIPELINE_SOURCE_SHA}" }
+            },
+            "environment": {
+              "platform": "linux/amd64",
+              "compiler": "rustc 1.79.0",
+              "os": "debian:bookworm-slim"
+            },
+            "artifact": {
+              "name": "my-service",
+              "digest": { "sha256": "$(cat /tmp/artifact.sha256 | awk '{print $1}')" }
+            }
+          }
+          EOF
+```
+
+Those `--locked --offline` flags? Non-negotiable. Without them, Cargo can reach `crates.io` during the build, which breaks hermeticity and drops you to SLSA Level 1. You don't want that.
+
+### Pinning the Base Image by Digest
+
+Notice the `@sha256:a3f2c...` suffix. Tag-based image references (`rust:1.79.0-slim`) are mutable — a registry admin can push a new layer under the same tag without anyone noticing. Digest pinning makes the image reference cryptographically bound to a specific content hash. If the image changes, the build fails at pull time rather than silently compiling against a different toolchain. (Trust me, you want the failure to be loud.)
+
+## Stage 2: SBOM Generation
+
+### Why SBOMs Are a Prerequisite, Not a Bonus
+
+A Software Bill of Materials is the *input* to your verification gate. Without it, the gate can check "is this artifact signed?" but can't answer "does this artifact contain CVE-2024-XXXXX?" or "was this dependency version the one declared in the lockfile?" It's not a nice-to-have. It's load-bearing.
+
+The SLSA spec recommends CycloneDX 1.5+ for machine-readable SBOMs. We generate both CycloneDX (for tooling) and SPDX 3.0 (for regulatory compliance) from the same build.
+
+### Syft in the Build Stage
+
+```yaml
+      - name: generate-sbom
+        command: |
+          set -euo pipefail
+          # CycloneDX JSON
+          syft dir target/release/ \
+            --format cyclonedx-json \
+            --output /tmp/sbom.cyclonedx.json \
+            --add-cpe \
+            --confidence 80
+
+          # SPDX 3.0 (for compliance teams)
+          syft dir target/release/ \
+            --format spdx-json@3.0 \
+            --output /tmp/sbom.spdx.json
+
+          # Record SBOM hash for attestation
+          SBOM_SHA256=$(sha256sum /tmp/sbom.cyclonedx.json | awk '{print $1}')
+          echo "SBOM_SHA256=${SBOM_SHA256}" >> /tmp/build-env
+          echo "SBOM_SHA256=${SBOM_SHA256}"
+```
+
+### Common Mistake: Generating the SBOM from the Container Image, Not the Binary
+
+A frequent error is running `syft image registry.internal/my-service:v1.2.3` *after* the image is pushed. This produces an SBOM that includes the base image's OS packages (glibc, openssl, etc.), inflating the dependency count and obscuring which packages *your code* actually links against. Generating from the compiled binary (`syft dir target/release/`) gives you a precise, application-scoped SBOM.
+
+If you need the full image SBOM for vulnerability scanning, generate a *second* SBOM in the verification stage — but keep the attestation chain bound to the application-level SBOM.
+
+## Stage 3: cosign Signing with Short-Lived KMS Keys
+
+### Keyless vs. KMS-Backed Signing
+
+cosign supports two signing modes:
+
+| Mode | Key Source | Rotation | Auditability |
+|------|-----------|----------|--------------|
+| Keyless (sigstore) | Fulcio OIDC + Rekor transparency log | Automatic (per-run) | Public, append-only log |
+| KMS-backed | AWS KMS / GCP KMS / Vault Transit | Manual or policy-driven | Private, org-controlled |
+
+For SLSA Level 3 in an enterprise context, KMS-backed signing is the way to go, because:
+
+1. **Key rotation is policy-driven**, not tied to a public transparency log's availability.
+2. **Audit logs live in your SIEM**, not a public Rekor instance.
+3. **Access control** is enforced at the KMS level (IAM, RBAC), not at the CI runner level.
+4. **Short-lived keys** (e.g., 1-hour TTL in Vault) limit the blast radius of a compromised signing credential.
+
+### Vault Transit with 1-Hour TTL
+
+```yaml
+      - name: sign-artifact
+        command: |
+          set -euo pipefail
+          # Acquire a short-lived signing key from Vault
+          # The key is scoped to this pipeline run and expires in 1 hour
+          VAULT_TOKEN=$(vault token create -ttl=1h -policy=cosign-signer \
+            | jq -r '.auth.client_token')
+          export VAULT_TOKEN
+
+          # Sign the binary
+          cosign sign-blob \
+            --key "azkv://https://vault.internal/transit/keys/cosign-signer" \
+            --yes \
+            target/release/my-service \
+            --output-signature /tmp/my-service.sig
+
+          # Sign the SBOM
+          cosign sign-blob \
+            --key "azkv://https://vault.internal/transit/keys/cosign-signer" \
+            --yes \
+            /tmp/sbom.cyclonedx.json \
+            --output-signature /tmp/sbom.sig
+
+          # Record signatures for attestation
+          SIG_SHA256=$(sha256sum /tmp/my-service.sig | awk '{print $1}')
+          SBOM_SIG_SHA256=$(sha256sum /tmp/sbom.sig | awk '{print $1}')
+          echo "SIG_SHA256=${SIG_SHA256}" >> /tmp/build-env
+          echo "SBOM_SIG_SHA256=${SBOM_SIG_SHA256}" >> /tmp/build-env
+```
+
+The Vault policy `cosign-signer` is deliberately narrow:
+
+```hcl
+path "transit/sign/cosign-signer" {
+  capabilities = ["create", "update"]
+}
+
+path "transit/verify/cosign-signer" {
+  capabilities = ["read"]
+}
+
+# No read access to the key material itself
+path "transit/keys/*" {
+  capabilities = []
+}
+```
+
+The CI runner never sees the private key. It sends the payload to Vault, receives a signature, and the key is destroyed after the 1-hour TTL. If the runner is compromised mid-build, the attacker gets a signature for *that specific payload* — they can't forge signatures for other artifacts. That's the whole point of the short TTL.
+
+### cosign Attestation (in-toto / SLSA Provenance)
+
+Signing the binary proves *who* signed it. An attestation proves *what* it is and *how* it was built. cosign wraps the SLSA provenance statement in an in-toto v1 attestation:
+
+```yaml
+      - name: attest-provenance
+        command: |
+          set -euo pipefail
+          cosign attest \
+            --predicate /tmp/build-provenance.json \
+            --predicate-type https://slsa.dev/provenance/v1 \
+            --key "azkv://https://vault.internal/transit/keys/cosign-signer" \
+            --yes \
+            target/release/my-service \
+            --output-attestation /tmp/provenance.att.json
+```
+
+This produces a signed attestation that binds:
+- The artifact's SHA-256
+- The source commit SHA
+- The builder identity (cluster, pod, toolchain version)
+- The SBOM hash
+- The build timestamp
+
+## Stage 4: The Verification Gate
+
+This is the stage that makes the entire chain *enforceable*. It runs in a **separate, read-only pod** with no write access to the artifact registry. It re-derives expected values from the source of truth and compares. No shortcuts.
+
+### Verification Logic
+
+```yaml
+stage:
+  name: attestation-verification
+  type: CD
+  spec:
+    executor:
+      type: K8s
+      spec:
+        clusterName: verification-isolated
+        podSpec:
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+          containers:
+            - name: verifier
+              image: registry.internal/tools/cosign:2.4.0@sha256:b8d4e...
+              env:
+                - name: COSIGN_EXPERIMENTAL
+                  value: "false"
+    steps:
+      - name: verify-signature
+        command: |
+          set -euo pipefail
+          # Verify the binary signature against the KMS public key
+          cosign verify-blob \
+            --key "azkv://https://vault.internal/transit/keys/cosign-signer" \
+            /tmp/my-service.sig \
+            target/release/my-service
+          echo "✓ Binary signature valid"
+
+      - name: verify-sbom
+        command: |
+          set -euo pipefail
+          cosign verify-blob \
+            --key "azkv://https://vault.internal/transit/keys/cosign-signer" \
+            /tmp/sbom.sig \
+            /tmp/sbom.cyclonedx.json
+          echo "✓ SBOM signature valid"
+
+      - name: verify-provenance
+        command: |
+          set -euo pipefail
+          # Verify the SLSA provenance attestation
+          cosign verify \
+            --key "azkv://https://vault.internal/transit/keys/cosign-signer" \
+            --predicate /tmp/provenance.att.json \
+            --predicate-type https://slsa.dev/provenance/v1 \
+            registry.internal/my-service:${PIPELINE_RUN_ID}
+
+          # Extract and validate provenance claims
+          cosign verify \
+            --key "azkv://https://vault.internal/transit/keys/cosign-signer" \
+            --json \
+            registry.internal/my-service:${PIPELINE_RUN_ID} \
+            | jq -e '
+              .attestation.predicate.source.digests.sha1[0] == "'"${PIPELINE_SOURCE_SHA}"'"
+              and
+              .attestation.predicate.builder.id | startswith("harness-k8s-cluster/build-isolated")
+            '
+          echo "✓ Provenance attestation valid"
+
+      - name: verify-sbom-integrity
+        command: |
+          set -euo pipefail
+          # Re-compute SBOM hash and compare to attested value
+          ACTUAL_SBOM_SHA=$(sha256sum /tmp/sbom.cyclonedx.json | awk '{print $1}')
+          ATTESTED_SBOM_SHA=$(source /tmp/build-env && echo "$SBOM_SHA256")
+
+          if [ "$ACTUAL_SBOM_SHA" != "$ATTESTED_SBOM_SHA" ]; then
+            echo "✗ SBOM hash mismatch: artifact was modified post-signing"
+            exit 1
+          fi
+          echo "✓ SBOM integrity confirmed"
+
+      - name: policy-check
+        command: |
+          set -euo pipefail
+          # Feed the attestation bundle into OPA
+          opa eval \
+            --data /policies/attestation.rego \
+            --input /tmp/attestation-bundle.json \
+            -f json \
+            | jq -e '.result[0].expressions[0].value.allowed == true'
+          echo "✓ Policy-as-code gate passed"
+```
+
+### The OPA Policy
+
+This Rego policy encodes the "hard-reject" logic. Any single failure blocks the deploy:
+
+```rego
+package attestation
+
+default allowed = false
+
+allowed {
+  input.signature.valid
+  input.sbom.signature_valid
+  input.provenance.source_sha == input.expected_source_sha
+  input.provenance.builder_id[_] == expected_builder
+  input.sbom.integrity_verified
+  input.timestamp.within_window
+  not has_critical_cves(input.sbom)
+}
+
+has_critical_cves(sbom) {
+  cve := sbom.vulnerabilities[_]
+  cve.severity == "critical"
+  cve.cvss_score > 9.0
+}
+
+within_window {
+  now := time.now_ns()
+  input.timestamp.build_time
+  (now - input.timestamp.build_time) < 3600e9  # 1 hour max age
+}
+```
+
+That `default allowed = false` line? That's the security-critical default. If *any* expression in the `allowed` rule fails to match, the policy denies. Fail-closed by construction. No "well, most checks passed, let it through."
+
+### Hard-Reject Behavior
+
+When verification fails, the pipeline doesn't merely "warn." It:
+
+1. **Stops all downstream stages** (deploy, smoke-test, notification).
+2. **Quarantines the artifact** by moving it to a `quarantine/` registry namespace with a `rejected` label.
+3. **Emits a structured alert** to the observability pipeline (see [Harness: Pipeline Observability — Black Box to Glass Box](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/)) with the exact verification step that failed.
+4. **Records the rejection** in an immutable audit log (append-only S3 bucket with Object Lock).
+
+```yaml
+      - name: on-verification-failure
+        command: |
+          set -euo pipefail
+          QUARANTINE_NS="quarantine"
+          docker tag registry.internal/my-service:${PIPELINE_RUN_ID} \
+            registry.internal/${QUARANTINE_NS}/my-service:${PIPELINE_RUN_ID}-rejected
+          docker push registry.internal/${QUARANTINE_NS}/my-service:${PIPELINE_RUN_ID}-rejected
+
+          # Emit structured alert
+          curl -sf -X POST "${ALERT_ENDPOINT}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "severity": "critical",
+              "event": "attestation_verification_failed",
+              "pipeline_run": "'"${PIPELINE_RUN_ID}"'",
+              "failed_stage": "'"${FAILED_STEP}"'",
+              "source_sha": "'"${PIPELINE_SOURCE_SHA}"'",
+              "timestamp": "'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'"
+            }'
+
+          exit 1  # Hard-stop the pipeline
+```
+
+## Wiring It All Together: The Complete Pipeline
+
+Here's how the stages connect in a Harness pipeline. The key architectural decision: **each stage's output is the next stage's input**, and the verification stage is *independent* — it re-fetches the artifact from the registry rather than trusting a shared filesystem.
+
+```{mermaid}
+flowchart TB
+  subgraph Build_Cluster["Build Cluster (isolated)"]
+    B1[Fetch Source\nSHA-pinned] --> B2[Hermetic Compile\n--offline --locked]
+    B2 --> B3[Generate SBOM\nSyft]
+    B3 --> B4[Sign Binary\n+ SBOM + Attestation\nVault KMS]
+    B4 --> B5[Push to Registry\nregistry.internal/my-service:RUN_ID]
+  end
+
+  subgraph Verify_Cluster["Verification Cluster (separate)"]
+    V1[Pull Artifact\nfrom registry] --> V2[Verify cosign sig\nagainst KMS pub key]
+    V2 --> V3[Verify SBOM\nhash + signature]
+    V3 --> V4[Verify Provenance\nSLSA L3 claims]
+    V4 --> V5[OPA Policy\nattestation.rego]
+    V5 -->|PASS| V6[Allow Deploy]
+    V5 -->|FAIL| V7[HARD STOP\nQuarantine + Alert]
+  end
+
+  B5 -->|artifact + sigs| V1
+
+  style V7 fill=#ff4444,color=#fff
+  style V6 fill=#44ff44,color=#000
+```
+
+The two clusters are **separate Kubernetes clusters** (or at minimum separate namespaces with NetworkPolicies that prevent lateral movement). The build cluster can be compromised without the verification cluster knowing. The verification cluster only needs:
+
+- Read access to the artifact registry.
+- Read access to the KMS public key (for signature verification).
+- Read access to the Vault policy (for OPA evaluation).
+- No write access to anything.
+
+### Idempotency and Re-runs
+
+If the pipeline re-runs (see [Harness: Pipeline Idempotency — Safe to Re-Ren, Guaranteed](/posts/2026-11-20-harness-pipeline-idempotency-safe-to-re-run-guaranteed/)), the verification stage has to be idempotent. It is, by design: it re-fetches the same artifact (same tag), re-verifies the same signatures, and re-evaluates the same policy. No state is mutated. The only state is the quarantine namespace, which is append-only.
+
+### Retry Budgets
+
+The verification stage should have a **retry budget of exactly 1** (i.e., no retries). A signature that fails verification on the first attempt will not pass on the second. Retrying a cryptographic verification is, frankly, a logic error. This aligns with the retry budget patterns in [Harness: Retry Budgets & Circuit Breakers in CI/CD](/posts/2026-11-20-harness-retry-budgets-circuit-breakers-in-cicd/):
+
+```yaml
+retry:
+  maxAttempts: 1
+  backoff: none
+  retryOn: []  # Never retry verification failures
+```
+
+## Common Mistakes and How to Avoid Them
+
+### 1. Signing in the Same Pod as the Build
+
+If the build runner is compromised, it can sign *any* payload with the KMS key (the key is available in-process). The fix: sign in a **separate stage** with a **separate service account** that has `transit/sign` but not `transit/sign` for other keys. Better yet, sign from a dedicated signing service that the build stage calls over mTLS.
+
+### 2. Trusting the Build Stage's Self-Reported Hash
+
+The build stage writes `SBOM_SHA256=abc123` to a file. The verification stage reads that file and compares. But a compromised build stage can write *any* hash it wants. The fix: the verification stage **re-computes** the hash from the artifact and compares it to the hash *embedded in the signed attestation*, not to a file the build stage wrote.
+
+### 3. Using Long-Lived Signing Keys
+
+A key that lives for 90 days gives an attacker a 90-day window to forge signatures. Ouch. The fix: short-lived keys (1-hour TTL in Vault, or per-run sigstore identities). The cost is a Vault call per signing operation — negligible compared to the security gain.
+
+### 4. Skipping the SBOM in the Attestation
+
+Signing the binary without signing the SBOM means an attacker can swap the SBOM (removing a critical CVE) while the binary signature remains valid. Sneaky. The fix: the SBOM hash is *inside* the provenance attestation, and the attestation is signed. Now the SBOM is cryptographically bound to the binary.
+
+### 5. Allowing Unsigned Artifacts in "Development"
+
+A common escape hatch is `if ENV == dev: skip verification`. This creates a path where a dev artifact leaks to staging or production via a manual promotion. The fix: **no environment skips attestation**. If you need unsigned builds for local development, use a separate, non-Harness build path. Period.
+
+### 6. Not Pinning the cosign Version
+
+cosign's verification logic changes between releases. A new cosign version might accept a signature format that the old version rejected (or vice versa). The fix: pin the cosign binary by SHA-256 in the verification image, and only upgrade via a reviewed PR that updates the pin and re-runs the full pipeline.
+
+## Testing the Verification Gate
+
+You can't test a security gate by only testing the happy path. (If you can, you're testing the wrong thing.) The test suite for the attestation pipeline must include **negative tests**:
+
+| Test Case | Expected Outcome |
+|-----------|-----------------|
+| Valid binary + valid signature + valid SBOM + valid provenance | PASS |
+| Valid binary + **tampered** signature (flip 1 bit) | FAIL: signature verification |
+| Valid binary + valid signature + **modified** SBOM | FAIL: SBOM hash mismatch |
+| Valid binary + valid signature + valid SBOM + **wrong source SHA** in provenance | FAIL: provenance claim |
+| Valid binary + valid signature + valid SBOM + **expired** build (2 hours old) | FAIL: timestamp window |
+| Valid binary + valid signature + SBOM containing **critical CVE (CVSS > 9.0)** | FAIL: policy gate |
+| **Missing** cosign signature on binary | FAIL: no signature found |
+| Valid signature from **wrong KMS key** | FAIL: key mismatch |
+
+Each of these is a separate Harness pipeline run with a mutated input. The verification stage must fail in all seven cases. If any one passes, the gate has a hole.
+
+```yaml
+# Example: negative test pipeline
+stage:
+  name: negative-test-tampered-sig
+  type: CD
+  spec:
+    steps:
+      - name: tamper
+        command: |
+          # Flip the last byte of the signature
+          printf '\x00' | dd of=/tmp/my-service.sig bs=1 seek=-1 conv=notrunc
+      - name: verify
+        command: |
+          # This MUST fail
+          cosign verify-blob \
+            --key "azkv://https://vault.internal/transit/keys/cosign-signer" \
+            /tmp/my-service.sig \
+            target/release/my-service
+          echo "UNEXPECTED: verification passed with tampered signature"
+          exit 1
+```
+
+## Integration with the Broader Harness Platform
+
+The attestation pipeline is one component of the autonomous agent harness. It composes with:
+
+- **Pipeline templates**: The attestation stages are defined once in a [composable template](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/) and referenced by every service pipeline. No team re-implements cosign verification.
+- **Policy-as-code**: The OPA gate is one rule among many in the [policy-as-code layer](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/). It sits alongside branch protection, secrets scanning, and deployment frequency checks.
+- **Observability**: Every verification pass/fail is a structured event in the [pipeline observability stack](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/). You can query "how many artifacts failed attestation in the last 30 days?" with a single PromQL query.
+- **Cost engineering**: The verification stage consumes compute. In the [cost engineering pipeline](/posts/2026-11-20-harness-pipeline-cost-engineering-every-second-budgeted/), it's budgeted like any other stage — typically < 5% of total pipeline cost since it's a single pod doing a handful of cryptographic operations.
+- **Concurrency**: The verification stage is stateless and can be [concurrency-locked](/posts/2026-11-20-harness-concurrency-locks-200-deploys-zero-collisions/) to prevent two pipelines from verifying the same artifact simultaneously (a race that could cause a double-quarantine).
+
+## Summary: The Attestation Checklist
+
+| Stage | What It Proves | Key Tool | Failure Mode Caught |
+|-------|---------------|----------|-------------------|
+| Hermetic Build | Artifact was compiled from *this* source, with *this* toolchain, in *this* environment | SLSA L3 + `--offline` | Substituted binary, poisoned dependency |
+| SBOM Generation | Exact list of dependencies and their versions | Syft | Hidden dependency, version mismatch |
+| cosign Signing | A trusted authority (KMS) authenticated this specific byte sequence | cosign + Vault | Tampered artifact, replay attack |
+| Provenance Attestation | The build *claims* a specific source, builder, and environment | cosign attest + in-toto | False provenance, misattributed build |
+| Verification Gate | All of the above are **independently confirmed** against the source of truth | cosign verify + OPA | Any of the above, plus expired or policy-violating artifacts |
+
+The chain is only as strong as its weakest link. The design principle that makes it work: **no stage trusts the output of the previous stage without independently re-verifying it against an external source of truth** (git SHA, KMS key, registry digest). The build stage says "I built this." The verification stage says "Let me check." And if the answer is no, the pipeline stops. Hard. No override. No "it's just dev." No "we'll fix it in the next deploy."
+
+That's the guarantee artifact attestation gives you: **every deployable artifact carries a cryptographic receipt that is verifiable by anyone with the public key, forever, without trusting the CI runner, the registry, or the deploy orchestrator.**
+
+---
+
+*Next in the series: we'll wire the attestation verification result into the self-service deploy platform so that a team's "deploy" button is physically incapable of promoting an unattested artifact — even if they have admin permissions.*

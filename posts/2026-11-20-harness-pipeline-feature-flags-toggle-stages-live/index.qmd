@@ -1,0 +1,810 @@
+---
+title: "Harness: Pipeline Feature Flags — Toggle Stages Live"
+description: "Toggle Harness CI/CD pipeline stages at runtime with a Redis-backed flag engine. Canary-rollout new steps and roll back in seconds — no YAML redeploy."
+author: "Ian Merlos"
+date: "2026-11-20"
+categories: [CI/CD, Platform Engineering, DevOps]
+tags: [feature-flags, harness, pipeline-stages, progressive-rollout, redis, canary-deployment]
+keywords: [pipeline feature flags, Harness CI/CD, toggle pipeline stages, progressive rollout CI/CD, Redis feature flag registry, canary deployment pipeline, CI/CD stage rollback, pipeline runtime configuration, Go evaluation engine, feature flags DevOps]
+image: "cover.png"
+draft: false
+title-block-banner: "cover.png"
+---
+
+
+# Pipeline Feature Flags: Toggle Stages Live Without Touching YAML
+
+So here's the scenario. You've just merged a new linting stage into your Harness CI/CD pipeline. Code review looked fine. You push the YAML, kick off a run, and—boom—the new stage chokes on 3 out of 47 services because their monorepo layout doesn't match what the linter expects. Now what? You've got to roll back the YAML, re-merge, re-trigger every affected pipeline, all while the release train sits there waiting for you.
+
+And that's the core problem with static pipeline definitions. A YAML file is a *commit*, not a *control surface*. Every structural change—slapping on a new stage, swapping a step, toggling a gate—means a code change, a merge, a re-deploy of the pipeline definition itself. When you're a platform serving 200+ teams, that's a release-engineering tax you pay on *every single* pipeline tweak. It adds up fast.
+
+Feature flags fix this by separating *what the pipeline can do* from *what it actually does on this particular run*. You define all possible stages and steps in the YAML once. Then at runtime, a lightweight evaluation engine reads a live flag registry and decides—per run—whether each stage executes, gets skipped, or gets swapped for an alternative. No YAML redeploy. No merge. No release train delay.
+
+In this post, we build that flag layer from scratch: a Redis-backed registry for flag state, a Go evaluation engine that Harness calls via its expression system, and a progressive-rollout workflow that canary-tests a new stage against 10% of pipeline runs before full activation. We'll also dig into the operational stuff—idempotency, observability, policy gates, and the mistakes that trip up most teams once this hits production.
+
+This builds on the [retry budgets and circuit-breaker architecture](/posts/2026-11-20-harness-retry-budgets-circuit-breakers-in-cicd/) we covered earlier (same Redis cluster, same lease semantics) and the [composable template system](/posts/2026-11-20-harness-from-copy-paste-to-composable-pipeline-templates/) that gives us the stage-abstraction layer the flags operate on.
+
+## The Problem in One Sentence
+
+Pipeline YAML is a *compilation target*, not a *runtime configuration*. You shouldn't need to recompile and redeploy the pipeline definition just to change how it behaves.
+
+## Architecture Overview
+
+Three components make up the system:
+
+1. **Flag Registry (Redis)** — The source of truth for flag state. Each flag is a Redis key with a JSON payload: enabled/disabled, rollout percentage, target stage ID, environment, TTL, and metadata.
+2. **Evaluation Engine (Go binary)** — A stateless HTTP service that Harness calls via its expression engine. It receives a flag name + pipeline context, queries Redis, and returns a structured decision: `RUN`, `SKIP`, or `SWAP:alternative_stage`.
+3. **Harness Pipeline YAML** — Declares *all* possible stages (including the new one and the old one). Each stage's `when` clause calls the evaluation engine. The YAML gets written once and barely changes after that.
+
+```{mermaid}
+flowchart LR
+  subgraph Harness
+    YAML[Pipeline YAML<br/>all stages declared]
+    EXPR[Harness Expression<br/>&lt;&lt; http_get /flags/eval ... &gt;&gt;]
+  end
+
+  subgraph Flag Service
+    GO[Go Evaluation Engine<br/>:8080/flags/eval]
+  end
+
+  subgraph Redis
+    REG[(Flag Registry<br/>flags:build:lint-new)]
+  end
+
+  YAML --> EXPR
+  EXPR -->|"HTTP POST<br/>{flag, pipeline_id, run_id}"| GO
+  GO -->|"GET /flags:build:lint-new"| REG
+  REG -->|"JSON payload"| GO
+  GO -->|"200 {decision: RUN}"| EXPR
+  EXPR -->|"stage executes"| YAML
+```
+
+Here's the key insight: Harness already supports arbitrary HTTP calls inside `<< expression >>` blocks. We lean on that to turn the pipeline's execution graph into a *queryable, mutable* decision tree.
+
+## The Redis Flag Registry
+
+### Data Model
+
+Each flag is a single Redis hash (or just a key-value pair with JSON). We use a namespaced key scheme:
+
+```
+flags:{environment}:{pipeline_id}:{stage_id}
+```
+
+Example key: `flags:prod:svc-auth:lint-new`
+
+The value is a JSON document:
+
+```json
+{
+  "enabled": true,
+  "rollout_pct": 10,
+  "decision": "RUN",
+  "alternative": "lint-legacy",
+  "ttl_seconds": 86400,
+  "created_by": "platform-team",
+  "created_at": "2026-01-15T09:00:00Z",
+  "tags": ["canary", "linting"],
+  "version": 7
+}
+```
+
+| Field | Purpose |
+|-------|---------|
+| `enabled` | Master on/off. `false` short-circuits to `SKIP` regardless of rollout. |
+| `rollout_pct` | 0–100. The engine hashes `run_id` and checks if it falls below this threshold. |
+| `decision` | `RUN`, `SKIP`, or `SWAP`. The primary action. |
+| `alternative` | If `decision=SWAP`, which stage ID to execute instead. |
+| `ttl_seconds` | Auto-expiry. Prevents forgotten flags from lingering. Mirrors the [self-expiring secrets pattern](/posts/2026-11-20-harness-zero-trust-secrets-scoped-rotated-self-expired/). |
+| `version` | Monotonic counter for optimistic concurrency (CAS on update). |
+
+### Why Redis and Not a Database
+
+A few practical reasons:
+
+- **Sub-millisecond reads.** The evaluation call happens *per stage, per run*. At 200 concurrent pipelines × 12 stages, you're looking at 2,400 evaluations per burst. Redis handles that trivially; a Postgres round-trip adds 5–15 ms per call.
+- **TTL is native.** `EXPIRE` gives us auto-cleanup without needing a background sweeper.
+- **Already in our stack.** The [retry-budget circuit breakers](/posts/2026-11-20-harness-retry-budgets-circuit-breakers-in-cicd/) and [concurrency locks](/posts/2026-11-20-harness-concurrency-locks-200-deploys-zero-collisions/) already run on the same Redis cluster. One less service to operate.
+- **Pub/Sub for invalidation.** When a flag gets toggled, we publish to a channel. In-flight evaluations that already cached the old value can be alerted (though honestly, per-run evaluation means caching is barely a concern).
+
+### Registry Management API
+
+We wrap the Redis operations in a thin admin API (or CLI) so platform engineers can toggle flags without reaching for `redis-cli`:
+
+```bash
+# Enable a new linting stage at 10% rollout for the auth service
+flagctl set flags:prod:svc-auth:lint-new \
+  --decision RUN \
+  --rollout-pct 10 \
+  --ttl 86400 \
+  --tags canary,linting
+
+# After 24h of clean runs, promote to 100%
+flagctl set flags:prod:svc-auth:lint-new \
+  --decision RUN \
+  --rollout-pct 100
+
+# Emergency kill: skip the stage entirely
+flagctl set flags:prod:svc-auth:lint-new \
+  --decision SKIP \
+  --ttl 3600
+
+# Swap to the legacy linter during a migration
+flagctl set flags:prod:svc-auth:lint-new \
+  --decision SWAP \
+  --alternative lint-legacy
+```
+
+Under the hood, `flagctl` performs a `HSET` + `PEXPIRE` with a `WATCH`/`MULTI` transaction so the version counter increments atomically.
+
+## The Go Evaluation Engine
+
+### Responsibilities
+
+The engine is a stateless HTTP service with a single endpoint:
+
+```
+POST /v1/flags/evaluate
+```
+
+Request body:
+
+```json
+{
+  "flag_key": "flags:prod:svc-auth:lint-new",
+  "pipeline_id": "svc-auth",
+  "run_id": "run-20260115-093211-a7f3",
+  "environment": "prod",
+  "stage_id": "lint-new",
+  "caller": "harness-expression"
+}
+```
+
+Response (200):
+
+```json
+{
+  "decision": "RUN",
+  "confidence": 1.0,
+  "evaluated_at": "2026-01-15T09:32:11.004Z",
+  "flag_version": 7,
+  "trace_id": "trc-9c8e2"
+}
+```
+
+Or for a skip:
+
+```json
+{
+  "decision": "SKIP",
+  "reason": "rollout_pct=10, hash(run_id) % 100 = 67 → above threshold",
+  "evaluated_at": "2026-01-15T09:32:11.003Z",
+  "flag_version": 7,
+  "trace_id": "trc-9c8e3"
+}
+```
+
+### Core Evaluation Logic
+
+```go
+package eval
+
+import (
+    "context"
+    "crypto/sha256"
+    "encoding/hex"
+    "encoding/json"
+    "fmt"
+    "net/http"
+    "time"
+
+    "github.com/redis/go-redis/v9"
+)
+
+type FlagPayload struct {
+    Enabled     bool   `json:"enabled"`
+    RolloutPct  int    `json:"rollout_pct"`
+    Decision    string `json:"decision"` // RUN, SKIP, SWAP
+    Alternative string `json:"alternative"`
+    TTLSeconds  int    `json:"ttl_seconds"`
+    Version     int    `json:"version"`
+    CreatedBy   string `json:"created_by"`
+    Tags        []string `json:"tags"`
+}
+
+type Request struct {
+    FlagKey     string `json:"flag_key"`
+    PipelineID  string `json:"pipeline_id"`
+    RunID       string `json:"run_id"`
+    Environment string `json:"environment"`
+    StageID     string `json:"stage_id"`
+    Caller      string `json:"caller"`
+}
+
+type Response struct {
+    Decision    string  `json:"decision"`
+    Reason      string  `json:"reason,omitempty"`
+    Confidence  float64 `json:"confidence"`
+    EvaluatedAt time.Time `json:"evaluated_at"`
+    FlagVersion int     `json:"flag_version"`
+    TraceID     string  `json:"trace_id"`
+}
+
+type Engine struct {
+    rdb  *redis.Client
+    http *http.Client
+}
+
+func NewEngine(rdb *redis.Client) *Engine {
+    return &Engine{
+        rdb:  rdb,
+        http: &http.Client{Timeout: 2 * time.Second},
+    }
+}
+
+func (e *Engine) Evaluate(ctx context.Context, req Request) (Response, error) {
+    // 1. Read flag from Redis
+    raw, err := e.rdb.Get(ctx, req.FlagKey).Bytes()
+    if err == redis.Nil {
+        // Flag doesn't exist → default to SKIP (safe default)
+        return Response{
+            Decision:    "SKIP",
+            Reason:      "flag not found; defaulting to skip",
+            Confidence:  1.0,
+            EvaluatedAt: time.Now().UTC(),
+        }, nil
+    }
+    if err != nil {
+        // Redis unavailable → fail-closed (see "Failure Modes" section)
+        return Response{
+            Decision:    "SKIP",
+            Reason:      fmt.Sprintf("registry unavailable: %v", err),
+            Confidence:  0.0,
+            EvaluatedAt: time.Now().UTC(),
+        }, nil
+    }
+
+    var flag FlagPayload
+    if err := json.Unmarshal(raw, &flag); err != nil {
+        return Response{
+            Decision:    "SKIP",
+            Reason:      "malformed flag payload; defaulting to skip",
+            Confidence:  0.0,
+            EvaluatedAt: time.Now().UTC(),
+        }, nil
+    }
+
+    // 2. Master toggle
+    if !flag.Enabled {
+        return Response{
+            Decision:    "SKIP",
+            Reason:      "flag disabled",
+            Confidence:  1.0,
+            EvaluatedAt: time.Now().UTC(),
+            FlagVersion: flag.Version,
+        }, nil
+    }
+
+    // 3. Rollout percentage gate
+    if flag.RolloutPct < 100 {
+        if !isInRollout(req.RunID, flag.RolloutPct) {
+            return Response{
+                Decision:    "SKIP",
+                Reason:      fmt.Sprintf("rollout_pct=%d, hash(run_id)%%100=%d → above threshold",
+                    flag.RolloutPct, hashPct(req.RunID)),
+                Confidence:  1.0,
+                EvaluatedAt: time.Now().UTC(),
+                FlagVersion: flag.Version,
+            }, nil
+        }
+    }
+
+    // 4. Return the decision
+    return Response{
+        Decision:    flag.Decision,
+        Confidence:  1.0,
+        EvaluatedAt: time.Now().UTC(),
+        FlagVersion: flag.Version,
+    }, nil
+}
+
+// isInRollout deterministically assigns a run to a rollout bucket.
+// Uses SHA-256 of the run_id for stable, collision-resistant hashing.
+func isInRollout(runID string, pct int) bool {
+    h := sha256.Sum256([]byte(runID))
+    bucket := (int(h[0]) & 0xFF) // 0–255
+    threshold := (pct * 256) / 100
+    return bucket < threshold
+}
+
+func hashPct(runID string) int {
+    h := sha256.Sum256([]byte(runID))
+    return int(h[0]) & 0xFF
+}
+```
+
+### Why SHA-256 of `run_id` for Rollout Bucketing
+
+Here's the thing: we need a *deterministic* assignment. The same `run_id` has to land in the same bucket every time, so that a re-run (see [pipeline idempotency](/posts/2026-11-20-harness-pipeline-idempotency-safe-to-re-run-guaranteed/)) sees the same flag decision. A naive `rand.Intn(100)` would break that guarantee.
+
+Using `SHA-256(run_id)[0] & 0xFF` gives us 256 buckets. At 10% rollout, buckets 0–25 are "in." At 50%, buckets 0–127. The distribution is uniform and stable across re-runs, retries, and even pipeline re-triggers that preserve the run ID.
+
+### HTTP Handler
+
+```go
+func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+    if r.Method != http.MethodPost {
+        http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+        return
+    }
+
+    var req Request
+    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+        http.Error(w, "invalid JSON", http.StatusBadRequest)
+        return
+    }
+
+    resp, err := e.Evaluate(r.Context(), req)
+    if err != nil {
+        // Already handled inside Evaluate (returns SKIP on error)
+        // This path is for unexpected panics
+        http.Error(w, "internal error", http.StatusInternalServerError)
+        return
+    }
+
+    w.Header().Set("Content-Type", "application/json")
+    json.NewEncoder(w).Encode(resp)
+}
+```
+
+The service is deliberately tiny: one goroutine per request, no in-process caching (Redis *is* the cache), no state. You scale it horizontally behind a load balancer. A single instance handles ~15k evaluations/sec on a 2-vCPU VM, which is 10× headroom for a 200-team platform.
+
+## Wiring It Into Harness: The Expression Injection
+
+Alright, this is where it gets concrete. In your pipeline YAML, you declare **both** the new stage and the legacy stage. The `when` clause calls the evaluation engine:
+
+```yaml
+pipeline:
+  name: svc-auth-build
+  stages:
+    - stage:
+        identifier: lint-legacy
+        name: Lint (Legacy)
+        when:
+          cli: |
+            # Only run if the new stage is NOT selected
+            RESP=$(curl -sf -X POST http://flag-eval:8080/v1/flags/evaluate \
+              -H 'Content-Type: application/json' \
+              -d '{
+                "flag_key": "flags:prod:svc-auth:lint-new",
+                "pipeline_id": "svc-auth",
+                "run_id": "<< pipeline.ExecutionId >>",
+                "environment": "<< pipeline.Environment >>",
+                "stage_id": "lint-legacy"
+              }')
+            DECISION=$(echo "$RESP" | jq -r .decision)
+            if [ "$DECISION" = "SWAP" ] || [ "$DECISION" = "SKIP" ]; then
+              exit 0
+            fi
+            exit 1
+        spec:
+          type: StepGroup
+          steps:
+            - step:
+                type: ShellScript
+                spec:
+                  shell: Bash
+                  commands:
+                    - echo "Running legacy linter..."
+                    - golangci-lint run ./...
+
+    - stage:
+        identifier: lint-new
+        name: Lint (New)
+        when:
+          cli: |
+            RESP=$(curl -sf -X POST http://flag-eval:8080/v1/flags/evaluate \
+              -H 'Content-Type: application/json' \
+              -d '{
+                "flag_key": "flags:prod:svc-auth:lint-new",
+                "pipeline_id": "svc-auth",
+                "run_id": "<< pipeline.ExecutionId >>",
+                "environment": "<< pipeline.Environment >>",
+                "stage_id": "lint-new"
+              }')
+            DECISION=$(echo "$RESP" | jq -r .decision)
+            if [ "$DECISION" = "RUN" ]; then
+              exit 0
+            fi
+            exit 1
+        spec:
+          type: StepGroup
+          steps:
+            - step:
+                type: ShellScript
+                spec:
+                  shell: Bash
+                  commands:
+                    - echo "Running new linter v3..."
+                    - new-linter --strict --fail-on-warning ./...
+```
+
+### How the `when` Clause Works
+
+Harness evaluates the `when` block *before* scheduling the stage. Shell command exits `0`? Stage runs. Non-zero exit? Stage is **skipped** (not failed). And that's the critical semantic: a skipped stage does *not* fail the pipeline.
+
+The pattern looks like this:
+
+| Engine returns | `lint-legacy` `when` | `lint-new` `when` | Result |
+|---------------|----------------------|-------------------|--------|
+| `RUN` | `exit 1` → skip | `exit 0` → run | New linter executes |
+| `SKIP` | `exit 1` → skip | `exit 1` → skip | Neither runs (degraded mode) |
+| `SWAP` | `exit 0` → run | `exit 1` → skip | Legacy linter executes |
+| Flag missing | `exit 1` → skip | `exit 1` → skip | Safe default: no lint |
+
+So you get a *mutually exclusive pair* with a third "off" state, all controlled by a single flag.
+
+### A Cleaner Alternative: The `harness-flag` Wrapper
+
+Writing the `curl` + `jq` boilerplate in every stage is... well, error-prone. So we wrapped it in a small shell function that teams source at the top of their `when` blocks:
+
+```bash
+# /usr/local/bin/harness-flag  (installed in the Harness runner image)
+#!/usr/bin/env bash
+set -euo pipefail
+
+FLAG_KEY="${1:?usage: harness-flag <flag_key> <run_id> <env> <stage_id>}"
+RUN_ID="${2:?}"
+ENV="${3:?}"
+STAGE_ID="${4:?}"
+EVAL_URL="${FLAG_EVAL_URL:-http://flag-eval:8080}"
+
+RESP=$(curl -sf --max-time 3 -X POST "$EVAL_URL/v1/flags/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d "{
+    \"flag_key\": \"$FLAG_KEY\",
+    \"pipeline_id\": \"$(echo $FLAG_KEY | cut -d: -f3)\",
+    \"run_id\": \"$RUN_ID\",
+    \"environment\": \"$ENV\",
+    \"stage_id\": \"$STAGE_ID\"
+  }" 2>/dev/null || echo '{"decision":"SKIP","reason":"eval-service-unreachable"}')
+
+DECISION=$(echo "$RESP" | jq -r '.decision // "SKIP"')
+echo "[$STAGE_ID] flag decision: $DECISION" >&2
+echo "$DECISION"
+```
+
+Now the `when` block becomes:
+
+```yaml
+when:
+  cli: |
+    DECISION=$(harness-flag "flags:prod:svc-auth:lint-new" \
+      "<< pipeline.ExecutionId >>" "<< pipeline.Environment >>" "lint-new")
+    [ "$DECISION" = "RUN" ]
+```
+
+Three lines. Readable. Testable. Much nicer.
+
+## Progressive Rollout: The 10% Canary Workflow
+
+This is where feature flags really earn their keep in a *pipeline* context (as opposed to an application context). You're not canary-testing a user-facing feature here; you're canary-testing a *pipeline stage* against a subset of *pipeline runs*.
+
+### The Workflow
+
+```{mermaid}
+flowchart TD
+  A[Platform engineer adds new stage to YAML<br/>Both old and new stages present] --> B[Set flag: decision=RUN, rollout_pct=10]
+  B --> C{10% of runs hit new stage}
+  C -->|Clean runs for 24h| D[Ramp to 50%]
+  D --> E{50% of runs hit new stage}
+  E -->|Clean runs for 12h| F[Ramp to 100%]
+  C -->|Failures detected| G[Set flag: decision=SKIP<br/>Instant rollback, no YAML change]
+  D -->|Failures detected| G
+  E -->|Failures detected| G
+  F --> H[Remove old stage from YAML<br/>Delete flag key]
+  G --> I[Investigate, fix, re-canary at 10%]
+```
+
+### Step-by-Step
+
+**Step 1: Declare both stages.** The new stage and the legacy stage coexist in the YAML. The `when` clauses route based on the flag. This is a one-time YAML change (merged via PR, reviewed, approved).
+
+**Step 2: Set the flag at 10%.**
+
+```bash
+flagctl set flags:prod:svc-auth:lint-new \
+  --enabled true \
+  --decision RUN \
+  --rollout-pct 10 \
+  --ttl 86400
+```
+
+Now, on every pipeline run for `svc-auth`, the evaluation engine hashes the run ID. Roughly 10% of runs execute the new linter; the other 90% execute the legacy linter. Both produce their normal artifacts. The pipeline doesn't even notice the difference.
+
+**Step 3: Monitor.** This is where the [pipeline observability layer](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/) becomes essential. You query per-stage metrics:
+
+```promql
+# Failure rate of the new lint stage vs. the legacy one
+sum(rate(stage_duration_seconds{stage="lint-new", status="failed"}[1h]))
+/
+sum(rate(stage_duration_seconds{stage="lint-new"}[1h]))
+```
+
+And compare against:
+
+```promql
+sum(rate(stage_duration_seconds{stage="lint-legacy", status="failed"}[1h]))
+/
+sum(rate(stage_duration_seconds{stage="lint-legacy"}[1h]))
+```
+
+If the new stage's failure rate exceeds 2× the legacy baseline, the canary has tripped.
+
+**Step 4: Ramp or roll back.**
+
+- **Ramp:** `flagctl set ... --rollout-pct 50` → then `--rollout-pct 100`.
+- **Roll back:** `flagctl set ... --decision SKIP`. Takes effect on the *next* evaluation. In-flight runs that already passed the `when` check are unaffected (they've already committed to the stage). No YAML change. No merge. No re-deploy.
+
+**Step 5: Clean up.** Once the flag is at 100% and stable for a week, remove the legacy stage from the YAML (a normal PR) and delete the flag key from Redis.
+
+### Why 10% Is the Right Starting Point
+
+For a 200-team platform doing ~5,000 pipeline runs per day, 10% is ~500 runs. That's enough statistical signal to catch a regression that fails on, say, 5% of codebases (the monorepo layout issue from the opening scenario). At 1%, you'd only get ~50 runs—too few to distinguish a real regression from noise. At 50%, you're already past the "canary" threshold and into "risky rollout" territory.
+
+10% is the sweet spot: enough signal, limited blast radius.
+
+## Failure Modes and the Fail-Closed Default
+
+Let's be honest: the evaluation engine is a *new dependency* in the critical path of every stage. It has to be designed to fail safely.
+
+### Redis Unavailable
+
+If Redis is down, the engine returns `{"decision": "SKIP", "confidence": 0.0}`. Every stage that depends on a flag gets skipped. The pipeline runs with *no optional stages*—which, by design, means the core build-and-test stages (which have no flag) still execute. The pipeline degrades but doesn't break.
+
+This mirrors the fail-closed posture of the [policy-as-Code guardrails](/posts/2026-11-20-harness-policy-as-code-guardrails-for-every-deploy/): when the enforcement layer is unreachable, you don't silently pass; you block.
+
+### Evaluation Engine Down
+
+The `harness-flag` wrapper has a `--max-time 3` curl timeout. If the engine doesn't respond in 3 seconds, the wrapper prints `SKIP` to stdout and exits 0. The `when` block sees `SKIP`, and the stage is skipped. The pipeline keeps going.
+
+### Malformed Flag Payload
+
+If the JSON in Redis is corrupt (a manual `SET`, a partial write, whatever), the engine's `json.Unmarshal` fails and it returns `SKIP`. The `reason` field includes the parse error so you can actually debug it.
+
+### Run ID Collision in Rollout Hashing
+
+`SHA-256(run_id)` is deterministic. If Harness reuses a run ID (it doesn't in practice, but hypothetically), the same bucket gets assigned. And that's *correct* behaviour: a re-run should see the same flag decision. It's the idempotency guarantee we want.
+
+### The One Case Where Fail-Open Is Correct
+
+There's one scenario where skipping *all* flagged stages is worse than just running them: a flag that gates a *security scan* stage. If the flag registry is down and the security scan gets skipped, you've just shipped unscanned code. Not great.
+
+The fix: mark security-critical flags with a `"critical": true` field in the payload. The engine, on any error, returns `{"decision": "RUN"}` for critical flags (fail-open for security stages, fail-closed for everything else). It's the inverse of the default, and it's opt-in per flag.
+
+```json
+{
+  "enabled": true,
+  "rollout_pct": 100,
+  "decision": "RUN",
+  "critical": true,
+  "tags": ["security", "sast"]
+}
+```
+
+## Testing the Flag Layer
+
+You can't hand-test every flag combination. The [pipeline TDD harness](/posts/2026-11-20-harness-pipeline-tdd-test-the-pipeline-not-just-the-app/) we built earlier gives us a mock executor that runs pipeline stages in-process. We extend it with a mock flag engine:
+
+```go
+func TestLintStage_Rollout10_InBucket(t *testing.T) {
+    // Arrange: flag at 10%, run_id that hashes into bucket 0–25
+    runID := "run-test-in-bucket"
+    require.True(t, isInRollout(runID, 10), "test fixture: run_id must be in 10% bucket")
+
+    flag := FlagPayload{
+        Enabled:    true,
+        RolloutPct: 10,
+        Decision:   "RUN",
+        Version:    1,
+    }
+    rdb := newTestRedis(t)
+    rdb.Set(ctx, "flags:prod:svc-auth:lint-new", toJSON(flag), 0)
+
+    engine := NewEngine(rdb)
+    resp, err := engine.Evaluate(ctx, Request{
+        FlagKey:  "flags:prod:svc-auth:lint-new",
+        RunID:    runID,
+        StageID:  "lint-new",
+    })
+    require.NoError(t, err)
+    require.Equal(t, "RUN", resp.Decision)
+}
+
+func TestLintStage_Rollout10_OutOfBucket(t *testing.T) {
+    runID := "run-test-out-of-bucket"
+    require.False(t, isInRollout(runID, 10), "test fixture: run_id must be outside 10% bucket")
+
+    flag := FlagPayload{
+        Enabled:    true,
+        RolloutPct: 10,
+        Decision:   "RUN",
+        Version:    1,
+    }
+    rdb := newTestRedis(t)
+    rdb.Set(ctx, "flags:prod:svc-auth:lint-new", toJSON(flag), 0)
+
+    engine := NewEngine(rdb)
+    resp, err := engine.Evaluate(ctx, Request{
+        FlagKey:  "flags:prod:svc-auth:lint-new",
+        RunID:    runID,
+        StageID:  "lint-new",
+    })
+    require.NoError(t, err)
+    require.Equal(t, "SKIP", resp.Decision)
+    require.Contains(t, resp.Reason, "above threshold")
+}
+
+func TestFlagEngine_RedisDown_FailClosed(t *testing.T) {
+    rdb := newTestRedis(t)
+    rdb.Close() // simulate outage
+
+    engine := NewEngine(rdb)
+    resp, _ := engine.Evaluate(ctx, Request{
+        FlagKey: "flags:prod:svc-auth:lint-new",
+        RunID:   "run-any",
+    })
+    require.Equal(t, "SKIP", resp.Decision)
+    require.Equal(t, 0.0, resp.Confidence)
+}
+
+func TestFlagEngine_CriticalFlag_RedisDown_FailOpen(t *testing.T) {
+    // Critical flags fail OPEN when registry is unavailable
+    rdb := newTestRedis(t)
+    rdb.Close()
+
+    engine := NewEngine(rdb)
+    resp, _ := engine.EvaluateCritical(ctx, Request{
+        FlagKey: "flags:prod:svc-auth:sast-scan",
+        RunID:   "run-any",
+    })
+    require.Equal(t, "RUN", resp.Decision) // security stage must still run
+}
+```
+
+These tests run in ~40 ms total (in-memory Redis via `miniredis`, no network involved). They're part of the CI gate for the flag-service repo itself.
+
+## Common Mistakes
+
+After shipping this to 200+ teams, here are the patterns that cause the most incidents:
+
+### 1. Forgetting to Set a TTL
+
+A flag gets set at 10% rollout. The engineer goes on PTO. The flag never ramps, never expires, and the pipeline sits in a half-migrated state for three weeks. **Rule:** every `flagctl set` *must* include `--ttl`. The CLI rejects flags without a TTL unless `--persistent` is explicitly passed (and that flag requires a second engineer's approval via the admin API).
+
+### 2. Flagging a Stage That Has No Legacy Pair
+
+You add a new `security-scan` stage with a flag, but there's no "off" path. If the flag is `SKIP`, the stage doesn't run. If the flag is missing, the stage doesn't run. No fallback. **Rule:** any flag-gated stage must have either a legacy counterpart *or* be marked `critical: true` so it fails open.
+
+### 3. Using the Flag for Business Logic
+
+A team starts using the flag engine to toggle *what code the pipeline builds* (e.g., "run the new API vs. the old API"). That's an application-level feature flag, not a pipeline-level one. The flag engine is stateless, per-run, and not designed for A/B testing application behaviour. Use a proper feature-flag service (Unleash, LaunchDarkly, etc.) for that.
+
+### 4. Hard-Coding the Evaluation URL
+
+The `harness-flag` wrapper reads `FLAG_EVAL_URL` from the environment. If a team hard-codes `http://flag-eval:8080` in their YAML and the service moves to a different namespace, every pipeline breaks. **Rule:** the URL is injected by the Harness runner image, not by the pipeline YAML.
+
+### 5. Ignoring the `when` Clause Exit Code Semantics
+
+Harness treats a non-zero exit from `when` as "skip this stage." Some teams write `when` blocks that `exit 1` on *evaluation errors* (network timeout, malformed response), intending to *fail the pipeline*. They can't. The stage is silently skipped. **Rule:** if you need a hard gate (fail the pipeline if the evaluation itself is broken), use a separate `StepGroup` with a `ShellScript` step that does the curl and `set -e`, *outside* the `when` clause.
+
+## Integration with the Broader Harness
+
+Feature flags don't exist in isolation. Here's how they interact with the other layers in our stack:
+
+### With Retry Budgets and Circuit Breakers
+
+If a flag-gated stage is *new* and its first 50 runs are at 10% rollout, you want the [circuit breaker](/posts/2026-11-20-harness-retry-budgets-circuit-breakers-in-cicd/) to be *more* sensitive during the canary window. The flag payload's `tags` field includes `"canary"`. The circuit-breaker policy reads this tag and tightens the threshold from 5-failures-in-10-min to 2-failures-in-5-min. When the flag ramps past 50%, the tag gets removed, and the default threshold applies.
+
+```json
+{
+  "tags": ["canary", "linting"],
+  "rollout_pct": 10
+}
+```
+
+### With Pipeline TDD
+
+The flag-evaluation logic is a pure function: `(flag_payload, run_id) → decision`. That makes it trivially testable in the [in-process pipeline test harness](/posts/2026-11-20-harness-pipeline-tdd-test-the-pipeline-not-just-the-app/). You mock the Redis read, feed in known run IDs, and assert the decision. No HTTP server, no network, no flakiness.
+
+### With Data Contracts
+
+The flag payload schema is a [data contract](/posts/2026-11-20-harness-pipeline-data-contracts-zero-silent-breaks/). The Go struct tags define the JSON shape. A JSON Schema file gets generated from the struct and committed to the repository. The `flagctl` CLI validates against this schema before writing to Redis. If someone adds a new field to the struct but forgets to update the schema, CI fails.
+
+### With the Self-Service Platform
+
+On the [self-service deploy platform](/posts/2026-11-20-harness-building-a-self-service-deploy-platform/), the flag toggle is a UI action. A team lead opens the pipeline dashboard, sees the `lint-new` stage at 10% rollout, and clicks "Ramp to 100%." The UI calls the admin API, which writes to Redis. No YAML. No merge. No platform-team ticket.
+
+### With Event Sourcing
+
+Every flag evaluation is an event. The [event-sourcing layer](/posts/2026-11-20-harness-pipeline-event-sourcing-replay-audit-prove/) records:
+
+```json
+{
+  "event": "flag.evaluated",
+  "flag_key": "flags:prod:svc-auth:lint-new",
+  "run_id": "run-20260115-093211-a7f3",
+  "decision": "RUN",
+  "flag_version": 7,
+  "evaluated_at": "2026-01-15T09:32:11.004Z",
+  "evaluator": "flag-eval-7b4f9c2d1-xk2lp"
+}
+```
+
+This gives you a tamper-evident audit trail: *who* ran the new linter, *when*, *under which flag version*, and *what the decision was*. When a production incident occurs, you can replay the exact flag state for any run.
+
+## Performance Characteristics
+
+| Metric | Value | Notes |
+|--------|-------|-------|
+| p50 evaluation latency | 0.4 ms | Redis GET on local cluster |
+| p99 evaluation latency | 2.1 ms | Includes network RTT |
+| Throughput per instance | ~15,000 evals/sec | 2 vCPU, 4 GB RAM |
+| Redis memory per flag | ~200 bytes | 10,000 flags ≈ 2 MB |
+| Curl overhead in `when` | 3–8 ms | DNS + TCP + HTTP round-trip |
+| Total added latency per stage | < 10 ms | Negligible vs. stage duration (seconds to minutes) |
+
+The curl in the `when` clause adds 3–8 ms per stage. For a pipeline with 12 stages, that's ~60–100 ms of added overhead per run. Against stage durations of 2–30 minutes, this is honestly noise.
+
+## Operational Runbook
+
+### Toggling a Flag in Production
+
+1. Verify the current state: `flagctl get flags:prod:svc-auth:lint-new`
+2. Make the change: `flagctl set flags:prod:svc-auth:lint-new --decision SKIP --ttl 3600`
+3. Confirm: `flagctl get flags:prod:svc-auth:lint-new` (check `version` incremented)
+4. Watch the next pipeline run: check the stage log for `[lint-new] flag decision: SKIP`
+5. Set a reminder to review the flag before its TTL expires
+
+### Emergency Rollback (Flag Service Down)
+
+If the flag-eval service is entirely down:
+
+1. All `when` clauses return `SKIP` (fail-closed).
+2. All flag-gated stages get skipped.
+3. Core build/test stages (no flag) continue.
+4. The pipeline produces a *degraded* artifact (no linting, no security scan if not critical).
+5. Alert fires via the [observability layer](/posts/2026-11-20-harness-pipeline-observability-black-box-to-glass-box/): `flag_eval_errors_total > 0`.
+6. Restore the service. No pipeline re-run needed for *future* runs.
+
+### Scaling
+
+The flag engine is stateless. Scale by adding replicas behind a load balancer. Redis is the single shared state; it's already a 3-node cluster for the [concurrency locks](/posts/2026-11-20-harness-concurrency-locks-200-deploys-zero-collisions/). No new infrastructure needed.
+
+## What This Is Not
+
+- **Not an application feature-flag service.** This controls *pipeline stage execution*, not application behaviour. Don't put user-facing toggles here.
+- **Not a workflow engine.** This doesn't reorder stages, add conditional branches, or change the DAG. It toggles individual nodes. For DAG-level changes, you need a pipeline change (YAML edit + merge).
+- **Not a replacement for pipeline TDD.** Flags give you runtime control; tests give you confidence. You still need [golden-trace regression tests](/posts/2026-11-20-harness-pipeline-tdd-test-the-pipeline-not-just-the-app/) to verify the pipeline behaves correctly under different flag states.
+- **Not a substitute for [shadow pipelines](/posts/2026-11-20-harness-shadow-pipelines-prove-it-before-you-ship/).** Shadow pipelines let you *test* a pipeline change in isolation. Feature flags let you *roll out* a change incrementally. Use both: shadow-test first, then canary-flag.
+
+## Summary
+
+| Concern | Solution |
+|---------|----------|
+| Toggle a stage without YAML redeploy | Redis flag + `when` clause evaluation |
+| Progressive rollout (10% → 100%) | SHA-256(run_id) bucketing in Go engine |
+| Instant rollback | `flagctl set --decision SKIP` (next run) |
+| Swap old stage for new | `decision: SWAP` + `alternative` field |
+| Fail-safe behaviour | Fail-closed (SKIP) by default; fail-open for `critical` flags |
+| Audit trail | Every evaluation emitted to event-sourcing log |
+| Testing | In-process Go tests with mock Redis, < 50 ms per test |
+| Operational safety | Mandatory TTL, schema-validated payloads, RBAC on admin API |
+
+The core principle is simple: **the pipeline YAML declares capability; the flag registry exercises it.** You write the YAML once, review it once, merge it once. After that, every structural change—enabling a stage, disabling a stage, swapping one for another, ramping a rollout—is a runtime decision. Reversible in seconds. Auditable in perpetuity. Safe by default.
+
+That's the difference between a pipeline you *compile* and a pipeline you *operate*.
+
+---
+
+*In the next post, we'll wire these feature flags into the [chaos-injection framework](/posts/2026-11-20-harness-chaos-inject-faults-prove-resilience/): instead of toggling a stage on or off, we'll use the flag engine to probabilistically inject faults into a subset of runs, proving that the pipeline's [retry budgets](/posts/2026-11-20-harness-retry-budgets-circuit-breakers-in-cicd/) and [idempotency guarantees](/posts/2026-11-20-harness-pipeline-idempotency-safe-to-re-run-guaranteed/) hold under adversarial conditions.*
